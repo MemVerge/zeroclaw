@@ -1317,6 +1317,13 @@ rpc_type! {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionUpdateEvent {
+    ToolDispatchFailed {
+        session_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
+        name: String,
+        error: String,
+    },
     AgentMessageChunk {
         session_id: String,
         text: String,

@@ -15,6 +15,9 @@ use zeroclaw_api::agent::{ToolArtifact, TurnEvent};
 use super::loop_::{ParsedToolCall, ToolLoopCancelled, is_tool_loop_cancelled, scrub_credentials};
 use super::turn::{ModelSwitchCallback, TurnMeta, scope_model_switch_state};
 
+mod dispatch_failure;
+use dispatch_failure::{RejectedDispatch, report_dispatch_failure};
+
 // ── Helpers ──────────────────────────────────────────────────────────────
 
 /// If a just-completed tool call was a successful `TodoWrite`, build the
@@ -130,14 +133,23 @@ pub(crate) async fn execute_one_tool(
     let start = Instant::now();
 
     if is_excluded_tool(call_name, dispatch.excluded_tools) {
-        return Ok(unavailable_tool_outcome(
+        let outcome = unavailable_tool_outcome(
             call_name,
             tool_call_id_owned,
             &full_args,
             meta,
             observer,
             start.elapsed(),
-        ));
+        );
+        return Ok(report_dispatch_failure(
+            event_tx,
+            RejectedDispatch {
+                name: call_name,
+                id: tool_call_id,
+            },
+            outcome,
+        )
+        .await);
     }
 
     let static_tool = find_tool(dispatch.tools_registry, call_name);
@@ -186,25 +198,43 @@ pub(crate) async fn execute_one_tool(
             parent_agent_alias: meta.parent_agent_alias.map(|s| s.to_string()),
             turn_id: Some(meta.turn_id.to_string()),
         });
-        return Ok(ToolExecutionOutcome {
+        let outcome = ToolExecutionOutcome {
             output: reason.clone(),
             success: false,
             error_reason: Some(reason),
             duration,
             receipt: None,
             output_data: None,
-        });
+        };
+        return Ok(report_dispatch_failure(
+            event_tx,
+            RejectedDispatch {
+                name: call_name,
+                id: tool_call_id,
+            },
+            outcome,
+        )
+        .await);
     };
 
     if is_excluded_tool(tool.name(), dispatch.excluded_tools) {
-        return Ok(unavailable_tool_outcome(
+        let outcome = unavailable_tool_outcome(
             call_name,
             tool_call_id_owned,
             &full_args,
             meta,
             observer,
             start.elapsed(),
-        ));
+        );
+        return Ok(report_dispatch_failure(
+            event_tx,
+            RejectedDispatch {
+                name: call_name,
+                id: tool_call_id,
+            },
+            outcome,
+        )
+        .await);
     }
 
     use ::zeroclaw_log::Instrument;
@@ -551,6 +581,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use zeroclaw_api::tool::Tool;
 
+    mod dispatch_failures;
+
     /// Minimal tool that records invocations. Used to verify that the
     /// poisoned-lock recovery path still resolves an activated tool and
     /// calls its execute method successfully.
@@ -694,6 +726,7 @@ mod tests {
             channel_name: "test",
         };
         let excluded = vec!["docker-mcp__extract_text".to_string()];
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
         let outcome = execute_one_tool(
             "extract_text",
             serde_json::json!({}),
@@ -708,7 +741,7 @@ mod tests {
             &NoopObserver,
             None,
             None,
-            None,
+            Some(&sender),
         )
         .await
         .expect("excluded activated tool should return an unavailable outcome");
@@ -719,6 +752,11 @@ mod tests {
             "Tool not available in this turn: extract_text"
         );
         assert_eq!(invocations.load(Ordering::SeqCst), 0);
+        assert!(
+            matches!(receiver.try_recv(), Ok(zeroclaw_api::agent::TurnEvent::ToolDispatchFailed { id, name, .. })
+            if id.as_deref() == Some("call-1") && name == "extract_text")
+        );
+        assert!(receiver.try_recv().is_err(), "no synthetic execution pair");
     }
 
     use super::should_execute_tools_in_parallel;

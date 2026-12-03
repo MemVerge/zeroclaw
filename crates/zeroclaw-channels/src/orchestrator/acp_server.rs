@@ -2300,6 +2300,13 @@ fn map_tool_kind(name: &str) -> &'static str {
 
 fn notification_for_turn_event(session_id: &str, event: &TurnEvent) -> Option<JsonRpcNotification> {
     Some(match event {
+        TurnEvent::ToolDispatchFailed { id, name, error } => JsonRpcNotification {
+            jsonrpc: "2.0",
+            method: "_zeroclaw/tool_dispatch_failed",
+            params: serde_json::json!({
+                "sessionId": session_id, "toolCallId": id, "name": name, "error": error,
+            }),
+        },
         TurnEvent::Chunk { delta } => JsonRpcNotification {
             jsonrpc: "2.0",
             method: "session/update",
@@ -2563,6 +2570,22 @@ type RpcResult = std::result::Result<Value, RpcError>;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_dispatch_is_an_extension_notification_not_an_execution_update() {
+        let event = TurnEvent::ToolDispatchFailed {
+            id: None,
+            name: "missing".into(),
+            error: "Unknown tool: missing".into(),
+        };
+        let notification =
+            notification_for_turn_event("session-test", &event).expect("notification");
+
+        assert_eq!(notification.method, "_zeroclaw/tool_dispatch_failed");
+        assert_eq!(notification.params["sessionId"], "session-test");
+        assert!(notification.params["toolCallId"].is_null());
+        assert_eq!(notification.params["error"], "Unknown tool: missing");
+    }
 
     /// Upper bound for "this must not deadlock" waits in these tests.
     ///

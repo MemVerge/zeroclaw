@@ -889,6 +889,10 @@ fn history_trimmed_ws_frame(
     })
 }
 
+fn ws_dispatch_failure_frame(id: Option<&str>, name: &str, error: &str) -> serde_json::Value {
+    serde_json::json!({ "type": "tool_dispatch_failed", "id": id, "name": name, "error": error })
+}
+
 /// `TurnEvent::Stop` is per LLM call. Skip mid-turn `ToolUse` so WS clients
 /// do not treat a tool handoff as user-turn completion.
 fn ws_stop_frame(reason: &zeroclaw_api::StopReason) -> Option<serde_json::Value> {
@@ -1180,6 +1184,9 @@ async fn process_chat_message(
                     event_opt = event_rx.recv() => {
                     let Some(event) = event_opt else { break };
                     let ws_msg = match event {
+                        TurnEvent::ToolDispatchFailed { id, name, error } => {
+                            ws_dispatch_failure_frame(id.as_deref(), &name, &error)
+                        }
                         TurnEvent::Usage {
                             input_tokens,
                             cached_input_tokens: _,
@@ -1537,6 +1544,14 @@ mod tests {
             WS_CHANNEL_KEY, "wss",
             "WS ingress identity must stay `wss` — it is the name already used by \
              the turn span and SSE `channel` field; changing it splits attribution"
+        );
+    }
+
+    #[test]
+    fn ws_dispatch_failure_frame_does_not_invent_a_call_id_or_result() {
+        assert_eq!(
+            super::ws_dispatch_failure_frame(None, "missing", "Unknown tool: missing"),
+            serde_json::json!({ "type": "tool_dispatch_failed", "id": null, "name": "missing", "error": "Unknown tool: missing" })
         );
     }
 

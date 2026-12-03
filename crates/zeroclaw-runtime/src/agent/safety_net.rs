@@ -11,6 +11,9 @@ use zeroclaw_api::ingress::IngressContext;
 use zeroclaw_api::model_provider::TokenUsage;
 use zeroclaw_providers::{ChatResponse, ToolCall};
 
+#[path = "safety_net/dispatch_failures.rs"]
+mod dispatch_failures;
+
 // ── shared fixtures ─────────────────────────────────────────────────────
 
 struct TestAgent {
