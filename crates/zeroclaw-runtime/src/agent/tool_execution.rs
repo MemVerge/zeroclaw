@@ -15,8 +15,10 @@ use zeroclaw_api::agent::{ToolArtifact, TurnEvent};
 use super::loop_::{ParsedToolCall, ToolLoopCancelled, is_tool_loop_cancelled, scrub_credentials};
 use super::turn::{ModelSwitchCallback, TurnMeta, scope_model_switch_state};
 
-mod dispatch_failure;
-use dispatch_failure::{RejectedDispatch, report_dispatch_failure};
+pub(crate) mod dispatch_failure;
+use dispatch_failure::{RejectedDispatch, report_dispatch_failure, unavailable_tool_reason};
+mod prepared_call;
+pub(crate) use prepared_call::PreparedToolCall;
 
 // ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -64,7 +66,7 @@ fn unavailable_tool_outcome(
     observer: &dyn Observer,
     duration: Duration,
 ) -> ToolExecutionOutcome {
-    let reason = format!("Tool not available in this turn: {call_name}");
+    let reason = unavailable_tool_reason(call_name);
     observer.record_event(&ObserverEvent::ToolCall {
         tool: call_name.to_string(),
         tool_call_id: tool_call_id_owned,
@@ -109,9 +111,7 @@ pub struct ToolExecutionOutcome {
 // ── Single tool execution ────────────────────────────────────────────────
 
 pub(crate) async fn execute_one_tool(
-    call_name: &str,
-    call_arguments: serde_json::Value,
-    tool_call_id: Option<&str>,
+    call: &PreparedToolCall,
     dispatch: ToolDispatchContext<'_>,
     meta: &TurnMeta<'_>,
     observer: &dyn Observer,
@@ -119,6 +119,9 @@ pub(crate) async fn execute_one_tool(
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
 ) -> Result<ToolExecutionOutcome> {
+    let call_name = call.name.as_str();
+    let call_arguments = call.arguments.clone();
+    let tool_call_id = Some(call.event_id());
     let full_args = call_arguments.to_string();
     let tool_call_id_owned = tool_call_id.map(str::to_string);
     observer.record_event(&ObserverEvent::ToolCallStart {
@@ -145,7 +148,7 @@ pub(crate) async fn execute_one_tool(
             event_tx,
             RejectedDispatch {
                 name: call_name,
-                id: tool_call_id,
+                id: call.native_id(),
             },
             outcome,
         )
@@ -210,7 +213,7 @@ pub(crate) async fn execute_one_tool(
             event_tx,
             RejectedDispatch {
                 name: call_name,
-                id: tool_call_id,
+                id: call.native_id(),
             },
             outcome,
         )
@@ -230,7 +233,7 @@ pub(crate) async fn execute_one_tool(
             event_tx,
             RejectedDispatch {
                 name: call_name,
-                id: tool_call_id,
+                id: call.native_id(),
             },
             outcome,
         )
@@ -265,9 +268,7 @@ pub(crate) async fn execute_one_tool(
     // ToolResult. Native calls carry their own id; id-less text-protocol calls
     // get one synthesized UUID reused for both halves so ACP/WS clients key the
     // tool_call_update to the right pending tool_call.
-    let event_call_id = tool_call_id_owned
-        .clone()
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let event_call_id = call.event_id().to_owned();
 
     if let Some(tx) = event_tx {
         let _ = tx
@@ -493,7 +494,7 @@ pub fn should_execute_tools_in_parallel(
 // ── Parallel execution ───────────────────────────────────────────────────
 
 pub(crate) async fn execute_tools_parallel(
-    tool_calls: &[ParsedToolCall],
+    tool_calls: &[PreparedToolCall],
     dispatch: ToolDispatchContext<'_>,
     meta: &TurnMeta<'_>,
     observer: &dyn Observer,
@@ -505,9 +506,7 @@ pub(crate) async fn execute_tools_parallel(
         .iter()
         .map(|call| {
             execute_one_tool(
-                &call.name,
-                call.arguments.clone(),
-                call.tool_call_id.as_deref(),
+                call,
                 dispatch,
                 meta,
                 observer,
@@ -533,7 +532,7 @@ pub(crate) async fn execute_tools_parallel(
 // ── Sequential execution ─────────────────────────────────────────────────
 
 pub(crate) async fn execute_tools_sequential(
-    tool_calls: &[ParsedToolCall],
+    tool_calls: &[PreparedToolCall],
     dispatch: ToolDispatchContext<'_>,
     meta: &TurnMeta<'_>,
     observer: &dyn Observer,
@@ -548,9 +547,7 @@ pub(crate) async fn execute_tools_sequential(
             break;
         }
         let outcome = match execute_one_tool(
-            &call.name,
-            call.arguments.clone(),
-            call.tool_call_id.as_deref(),
+            call,
             dispatch,
             meta,
             observer,
@@ -573,7 +570,7 @@ pub(crate) async fn execute_tools_sequential(
 
 #[cfg(test)]
 mod tests {
-    use super::{ToolDispatchContext, execute_one_tool};
+    use super::{PreparedToolCall, ToolDispatchContext, execute_one_tool};
     use crate::observability::noop::NoopObserver;
     use crate::tools::ActivatedToolSet;
     use async_trait::async_trait;
@@ -671,9 +668,11 @@ mod tests {
             channel_name: "test",
         };
         let outcome = execute_one_tool(
-            "docker-mcp__extract_text",
-            serde_json::json!({}),
-            None,
+            &PreparedToolCall::new(ParsedToolCall {
+                name: "docker-mcp__extract_text".into(),
+                arguments: serde_json::json!({}),
+                tool_call_id: None,
+            }),
             ToolDispatchContext {
                 tools_registry: &[], // no static tools - force activated-tools path
                 activated_tools: Some(&activated),
@@ -728,9 +727,11 @@ mod tests {
         let excluded = vec!["docker-mcp__extract_text".to_string()];
         let (sender, mut receiver) = tokio::sync::mpsc::channel(16);
         let outcome = execute_one_tool(
-            "extract_text",
-            serde_json::json!({}),
-            Some("call-1"),
+            &PreparedToolCall::new(ParsedToolCall {
+                name: "extract_text".into(),
+                arguments: serde_json::json!({}),
+                tool_call_id: Some("call-1".into()),
+            }),
             ToolDispatchContext {
                 tools_registry: &[],
                 activated_tools: Some(&activated),

@@ -64,7 +64,8 @@ pub enum TurnEvent {
     Thinking {
         delta: String,
     },
-    /// A requested tool could not be dispatched (unknown or unavailable).
+    /// A requested tool could not be dispatched (unknown, unavailable,
+    /// invalid native arguments, or skipped by a duplicate-call guard).
     /// Emitted before the next model call, not as a synthetic execution pair.
     ToolDispatchFailed {
         /// Native correlation ID, absent for id-less text-protocol requests.

@@ -121,6 +121,9 @@ pub(crate) struct InterpretedResponse {
 pub(crate) struct RejectedNativeToolCall {
     pub(crate) tool_call_id: String,
     pub(crate) content: String,
+    pub(crate) name: String,
+    /// Source parse error, distinct from provider content containing raw arguments.
+    pub(crate) error_reason: String,
 }
 
 #[derive(Debug)]
@@ -144,18 +147,23 @@ fn parse_native_tool_call(call: &ToolCall) -> Result<ParsedToolCall, String> {
     })
 }
 
-fn rejected_tool_result(call: &ToolCall, invalid: bool) -> RejectedNativeToolCall {
-    let content = if invalid {
+const INVALID_NATIVE_SIBLING: &str =
+    "Tool execution skipped because another call had invalid JSON arguments.";
+
+fn rejected_tool_result(call: &ToolCall, invalid_reason: Option<&str>) -> RejectedNativeToolCall {
+    let content = if invalid_reason.is_some() {
         serde_json::json!({"INVALID_JSON": call.arguments}).to_string()
     } else {
         serde_json::json!({
-            "error": "Tool execution skipped because another call had invalid JSON arguments."
+            "error": INVALID_NATIVE_SIBLING
         })
         .to_string()
     };
     RejectedNativeToolCall {
         tool_call_id: call.id.clone(),
         content,
+        name: call.name.clone(),
+        error_reason: invalid_reason.unwrap_or(INVALID_NATIVE_SIBLING).to_owned(),
     }
 }
 
@@ -166,7 +174,13 @@ fn native_tool_call_rejection(
     let results = tool_calls
         .iter()
         .enumerate()
-        .map(|(index, call)| rejected_tool_result(call, failures.iter().any(|f| f.0 == index)))
+        .map(|(index, call)| {
+            let reason = failures
+                .iter()
+                .find(|failure| failure.0 == index)
+                .map(|(_, reason)| reason.as_str());
+            rejected_tool_result(call, reason)
+        })
         .collect();
     let issue = failures
         .iter()
@@ -256,6 +270,8 @@ pub(crate) async fn interpret_chat_response(
     // GLM format) only if the model_provider returned no native calls —
     // this ensures we support both native and prompt-guided models.
     let (mut calls, native_tool_rejection) = if specs.tool_specs.is_empty() {
+        super::rejected_calls::report_unavailable_native_calls(ctx.event_tx, &resp.tool_calls)
+            .await;
         (Vec::new(), None)
     } else {
         match parse_native_tool_calls(&resp.tool_calls) {
@@ -263,6 +279,9 @@ pub(crate) async fn interpret_chat_response(
             Err(rejection) => (Vec::new(), Some(rejection)),
         }
     };
+    if let Some(rejection) = &native_tool_rejection {
+        super::rejected_calls::report_native_rejection(ctx.event_tx, rejection).await;
+    }
     let mut parsed_text = String::new();
 
     if calls.is_empty()
@@ -410,6 +429,40 @@ mod tests {
         assert_eq!(rejection.results[0].tool_call_id, "toolu_1");
         assert!(rejection.results[0].content.contains("INVALID_JSON"));
         assert!(rejection.results[0].content.contains("const value ="));
+    }
+
+    #[test]
+    fn invalid_batch_keeps_existing_provider_error_payloads_separate_from_diagnostics() {
+        let calls = vec![
+            ToolCall {
+                id: "bad".into(),
+                name: "available".into(),
+                arguments: "{".into(),
+                extra_content: None,
+            },
+            ToolCall {
+                id: "skipped".into(),
+                name: "available".into(),
+                arguments: "{}".into(),
+                extra_content: None,
+            },
+        ];
+        let rejection = parse_native_tool_calls(&calls).expect_err("invalid batch");
+
+        assert_eq!(rejection.results[0].tool_call_id, "bad");
+        assert_eq!(
+            rejection.results[0].content,
+            serde_json::json!({"INVALID_JSON": "{"}).to_string()
+        );
+        assert!(rejection.results[0].error_reason.contains("invalid JSON"));
+        assert_eq!(rejection.results[1].tool_call_id, "skipped");
+        assert_eq!(
+            rejection.results[1].content,
+            serde_json::json!({
+                "error": "Tool execution skipped because another call had invalid JSON arguments."
+            })
+            .to_string()
+        );
     }
 
     #[test]

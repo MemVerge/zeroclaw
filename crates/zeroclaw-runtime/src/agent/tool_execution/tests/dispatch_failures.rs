@@ -10,9 +10,11 @@ async fn dispatch(name: &str, id: Option<&str>, excluded: &[String]) -> Vec<Turn
         channel_name: "test",
     };
     let outcome = execute_one_tool(
-        name,
-        serde_json::json!({"unused": "sensitive arguments"}),
-        id,
+        &PreparedToolCall::new(ParsedToolCall {
+            name: name.into(),
+            arguments: serde_json::json!({"unused": "sensitive arguments"}),
+            tool_call_id: id.map(str::to_owned),
+        }),
         ToolDispatchContext {
             tools_registry: &[],
             activated_tools: None,

@@ -3334,7 +3334,7 @@ mod tests {
     };
 
     use crate::agent::history::{DEFAULT_MAX_HISTORY_MESSAGES, InteractiveSessionState};
-    use crate::agent::tool_execution::{ToolDispatchContext, execute_one_tool};
+    use crate::agent::tool_execution::{PreparedToolCall, ToolDispatchContext, execute_one_tool};
     use parking_lot::RwLock;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -3343,7 +3343,7 @@ mod tests {
         Channel, ChannelApprovalRequest, ChannelApprovalResponse, ChannelMessage, SendMessage,
     };
     use zeroclaw_providers::{ChatMessage, ToolCall};
-    use zeroclaw_tool_call_parser::parse_tool_calls;
+    use zeroclaw_tool_call_parser::{ParsedToolCall, parse_tool_calls};
 
     fn extract_sop_started_run_id(content: &str) -> Option<String> {
         content
@@ -3848,9 +3848,11 @@ mod tests {
             channel_name: "test",
         };
         let result = execute_one_tool(
-            "unknown_tool",
-            call_arguments,
-            None,
+            &PreparedToolCall::new(ParsedToolCall {
+                name: "unknown_tool".into(),
+                arguments: call_arguments,
+                tool_call_id: None,
+            }),
             ToolDispatchContext {
                 tools_registry: &[],
                 activated_tools: None,
@@ -3892,9 +3894,11 @@ mod tests {
             channel_name: "test",
         };
         let outcome = execute_one_tool(
-            "extract_text",
-            serde_json::json!({ "value": "ok" }),
-            None,
+            &PreparedToolCall::new(ParsedToolCall {
+                name: "extract_text".into(),
+                arguments: serde_json::json!({ "value": "ok" }),
+                tool_call_id: None,
+            }),
             ToolDispatchContext {
                 tools_registry: &[],
                 activated_tools: Some(&activated),
@@ -3942,9 +3946,11 @@ mod tests {
             channel_name: "test",
         };
         let outcome = execute_one_tool(
-            "extract_text",
-            serde_json::json!({ "value": "ok" }),
-            None,
+            &PreparedToolCall::new(ParsedToolCall {
+                name: "extract_text".into(),
+                arguments: serde_json::json!({ "value": "ok" }),
+                tool_call_id: None,
+            }),
             ToolDispatchContext {
                 tools_registry: &[],
                 activated_tools: Some(&activated),
@@ -3977,9 +3983,11 @@ mod tests {
             channel_name: "test",
         };
         let outcome = execute_one_tool(
-            "empty_success",
-            serde_json::json!({}),
-            None,
+            &PreparedToolCall::new(ParsedToolCall {
+                name: "empty_success".into(),
+                arguments: serde_json::json!({}),
+                tool_call_id: None,
+            }),
             ToolDispatchContext {
                 tools_registry: &tools,
                 activated_tools: None,
@@ -4033,9 +4041,11 @@ mod tests {
             channel_name: "test",
         };
         let outcome = execute_one_tool(
-            "credential_output",
-            serde_json::json!({}),
-            None,
+            &PreparedToolCall::new(ParsedToolCall {
+                name: "credential_output".into(),
+                arguments: serde_json::json!({}),
+                tool_call_id: None,
+            }),
             ToolDispatchContext {
                 tools_registry: &tools,
                 activated_tools: None,
@@ -7265,6 +7275,7 @@ mod tests {
     #[tokio::test]
     async fn run_tool_call_loop_deduplicates_repeated_tool_calls() {
         let turn_id = uuid::Uuid::new_v4().to_string();
+        let (event_sender, mut events) = tokio::sync::mpsc::channel(256);
         let model_provider = ScriptedModelProvider::from_text_responses(vec![
             r#"<tool_call>
 {"name":"count_tool","arguments":{"value":"A"}}
@@ -7325,7 +7336,7 @@ mod tests {
             shared_budget: None,
             channel: None,
             collected_receipts: None,
-            event_tx: None,
+            event_tx: Some(event_sender),
             steering: None,
             new_messages_out: None,
             image_cache: None,
@@ -7338,6 +7349,26 @@ mod tests {
         })
         .await
         .expect("loop should finish after deduplicating repeated calls");
+
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let failures: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                zeroclaw_api::agent::TurnEvent::ToolDispatchFailed { id, name, error } => {
+                    Some((id, name, error))
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(&failures[..], [(None, name, error)]
+            if name.as_str() == "count_tool" && error.contains("Skipped duplicate")));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, zeroclaw_api::agent::TurnEvent::ToolCall { .. }))
+                .count(),
+            1
+        );
 
         assert!(
             result.ends_with("done"),
@@ -7456,6 +7487,7 @@ mod tests {
     #[tokio::test]
     async fn run_tool_call_loop_aborts_repeated_prompt_required_shell_before_reprompting() {
         let turn_id = uuid::Uuid::new_v4().to_string();
+        let (event_sender, mut events) = tokio::sync::mpsc::channel(256);
         let repeated_shell_call = r#"<tool_call>
 {"name":"shell","arguments":{"command":"pwd"}}
 </tool_call>"#;
@@ -7524,7 +7556,7 @@ mod tests {
             shared_budget: None,
             channel: Some(&channel),
             collected_receipts: None,
-            event_tx: None,
+            event_tx: Some(event_sender),
             steering: None,
             new_messages_out: None,
             image_cache: None,
@@ -7535,6 +7567,11 @@ mod tests {
         })
         .await
         .expect_err("identical prompt-required shell call should abort before another prompt");
+
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events.iter().any(|event| matches!(event,
+            zeroclaw_api::agent::TurnEvent::ToolDispatchFailed { id: None, name, error }
+            if name == "shell" && error.contains("repeated prompt-required"))));
 
         let err = err.to_string();
         assert!(
@@ -7557,6 +7594,7 @@ mod tests {
     async fn run_tool_call_loop_skips_same_round_prompt_required_shell_duplicate_without_reprompting()
      {
         let turn_id = uuid::Uuid::new_v4().to_string();
+        let (event_sender, mut events) = tokio::sync::mpsc::channel(256);
         let model_provider = ScriptedModelProvider::from_text_responses(vec![
             r#"<tool_call>
 {"name":"shell","arguments":{"command":"pwd"}}
@@ -7622,7 +7660,7 @@ mod tests {
             shared_budget: None,
             channel: Some(&channel),
             collected_receipts: None,
-            event_tx: None,
+            event_tx: Some(event_sender),
             steering: None,
             new_messages_out: None,
             image_cache: None,
@@ -7633,6 +7671,11 @@ mod tests {
         })
         .await
         .expect("same-round prompt-required duplicate should use duplicate result path");
+
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(events.iter().any(|event| matches!(event,
+            zeroclaw_api::agent::TurnEvent::ToolDispatchFailed { id: None, name, error }
+            if name == "shell" && error.contains("Skipped duplicate"))));
 
         assert!(
             result.ends_with("done"),

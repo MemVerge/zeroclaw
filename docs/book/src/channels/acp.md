@@ -127,7 +127,8 @@ Parts are joined with double newlines in the order they appear. Blob intake is s
 
 `stopReason` is `"end_turn"` on normal completion and `"cancelled"` when the turn was interrupted by `session/cancel`. The ACP completion signal is `stopReason`; ZeroClaw also includes the current final `content` string for existing clients.
 
-Rejected unknown/unavailable tool requests emit the optional extension notification
+Rejected tool requests (unknown/unavailable, invalid native arguments, or
+duplicate-call guards) emit the optional extension notification
 `_zeroclaw/tool_dispatch_failed` with `sessionId`, nullable `toolCallId`, `name`
 and credential-scrubbed `error`, before any recovery response. This is not a
 `tool_call`/`tool_call_update` pair: dispatch did not execute a tool. Clients that

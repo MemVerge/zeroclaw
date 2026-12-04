@@ -17,6 +17,7 @@ pub(crate) mod post_exec;
 pub(crate) mod protocol_detect;
 pub(crate) mod provider_call;
 pub(crate) mod redact;
+mod rejected_calls;
 pub(crate) mod results_collect;
 pub(crate) mod steering;
 pub(crate) mod stream_consume;
@@ -1097,7 +1098,7 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
         ) {
             if let Some(outcome) = slot {
                 executed_completed_indices.push(call_idx);
-                executed_completed_calls.push(call.clone());
+                executed_completed_calls.push(call.execution_call());
                 executed_completed_outcomes.push(outcome);
             }
         }
@@ -1141,7 +1142,6 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
                     if completed.contains(call_idx) {
                         continue;
                     }
-                    let call_id = events::resolve_tool_call_id(call);
                     let interrupted = crate::agent::tool_execution::ToolExecutionOutcome {
                         output: crate::i18n::get_required_cli_string(
                             "turn-tool-interrupted-before-result",
@@ -1152,7 +1152,7 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
                         receipt: None,
                         output_data: None,
                     };
-                    events::emit_tool_result(tx, &call_id, &call.name, &interrupted).await;
+                    events::emit_tool_result(tx, call.event_id(), &call.name, &interrupted).await;
                 }
             }
         }
