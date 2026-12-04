@@ -4713,6 +4713,14 @@ fn notification_for_turn_event(
     max_context_tokens: Option<u64>,
 ) -> Option<String> {
     let update = match event {
+        TurnEvent::ToolDispatchFailed { id, name, error } => {
+            SessionUpdateEvent::ToolDispatchFailed {
+                session_id: session_id.to_string(),
+                tool_call_id: id.clone(),
+                name: name.clone(),
+                error: error.clone(),
+            }
+        }
         TurnEvent::Chunk { delta } => SessionUpdateEvent::AgentMessageChunk {
             session_id: session_id.to_string(),
             text: delta.clone(),
@@ -4784,6 +4792,23 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use serde_json::json;
+
+    #[test]
+    fn dispatch_failure_notifications_preserve_optional_correlation_without_execution() {
+        for id in [None, Some("call-1".to_string())] {
+            let event = TurnEvent::ToolDispatchFailed {
+                id: id.clone(),
+                name: "missing".into(),
+                error: "Unknown tool: missing".into(),
+            };
+            let notification = notification_for_turn_event("session-test", &event, None)
+                .expect("dispatch failure notification");
+            let value: Value = serde_json::from_str(&notification).expect("notification JSON");
+            assert_eq!(value["params"]["type"], "tool_dispatch_failed");
+            assert_eq!(value["params"]["tool_call_id"].as_str(), id.as_deref());
+            assert_eq!(value["params"]["error"], "Unknown tool: missing");
+        }
+    }
 
     fn parse(s: &str) -> Value {
         serde_json::from_str(s).unwrap()

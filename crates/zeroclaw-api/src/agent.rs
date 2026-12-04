@@ -64,6 +64,16 @@ pub enum TurnEvent {
     Thinking {
         delta: String,
     },
+    /// A requested tool could not be dispatched (unknown, unavailable,
+    /// invalid native arguments, or skipped by a duplicate-call guard).
+    /// Emitted before the next model call, not as a synthetic execution pair.
+    ToolDispatchFailed {
+        /// Native correlation ID, absent for id-less text-protocol requests.
+        id: Option<String>,
+        name: String,
+        /// Human-facing diagnostic with credentials scrubbed.
+        error: String,
+    },
     /// The agent is invoking a tool.
     ToolCall {
         /// Stable correlation ID shared with the matching [`TurnEvent::ToolResult`].

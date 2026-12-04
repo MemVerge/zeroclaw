@@ -132,6 +132,20 @@ the tool so streaming clients can show a live running card. When the tool
 finishes, it emits the matching `TurnEvent::ToolResult` using the same
 correlation id.
 
+Unknown/excluded tools, invalid native JSON arguments and duplicate-call guards
+emit an independent `TurnEvent::ToolDispatchFailed` before any recovery response.
+An invalid native batch reports both the malformed calls and the siblings that
+were skipped; raw argument payloads remain in provider history, not diagnostics.
+Native calls received while no tools are enabled also report unavailability,
+without granting execution or changing the existing no-tools handling.
+
+Dispatch-failure events preserve the original optional request ID. A separate,
+once-minted execution ID keeps actual execution cards, interrupted results and
+history correlated; it does not turn an id-less rejected request into a native
+request. Hook cancellation and approval denial/replacement retain their existing
+compatibility event pairs, so the new event is not a second report of those
+outcomes. Executed tool failures still use `ToolResult`, not dispatch failure.
+
 Parallel execution is allowed only when:
 
 - the runtime knob enables parallel tools;

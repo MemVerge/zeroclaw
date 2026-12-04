@@ -7,7 +7,8 @@ use super::context::TurnCtx;
 use super::delivery_defaults::maybe_inject_channel_delivery_defaults;
 use super::events::{StreamDelta, emit_tool_call_pair};
 use super::redact::scrub_credentials;
-use crate::agent::tool_execution::ToolExecutionOutcome;
+use crate::agent::tool_execution::dispatch_failure::{RejectedDispatch, emit_dispatch_failure};
+use crate::agent::tool_execution::{PreparedToolCall, ToolExecutionOutcome};
 use crate::util::truncate_with_ellipsis;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -17,7 +18,13 @@ use zeroclaw_tool_call_parser::{ParsedToolCall, canonicalize_json_for_tool_signa
 pub(crate) struct PreparedToolCalls {
     pub(crate) ordered_results: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>>,
     pub(crate) executable_indices: Vec<usize>,
-    pub(crate) executable_calls: Vec<ParsedToolCall>,
+    pub(crate) executable_calls: Vec<PreparedToolCall>,
+}
+
+struct DuplicateToolCall<'a> {
+    name: &'a str,
+    arguments: &'a serde_json::Value,
+    native_id: Option<&'a str>,
 }
 
 fn tool_call_signature(tool_name: &str, tool_args: &serde_json::Value) -> (String, String) {
@@ -28,10 +35,14 @@ fn tool_call_signature(tool_name: &str, tool_args: &serde_json::Value) -> (Strin
 
 async fn record_duplicate_tool_call(
     ctx: &TurnCtx<'_>,
-    tool_name: &str,
-    tool_args: &serde_json::Value,
+    call: DuplicateToolCall<'_>,
     iteration: usize,
 ) -> ToolExecutionOutcome {
+    let DuplicateToolCall {
+        name: tool_name,
+        arguments: tool_args,
+        native_id,
+    } = call;
     let duplicate =
         format!("Skipped duplicate tool call '{tool_name}' with identical arguments in this turn.");
     ::zeroclaw_log::record!(
@@ -58,6 +69,15 @@ async fn record_duplicate_tool_call(
             )))
             .await;
     }
+    emit_dispatch_failure(
+        ctx.event_tx,
+        RejectedDispatch {
+            name: tool_name,
+            id: native_id,
+        },
+        &duplicate,
+    )
+    .await;
     ToolExecutionOutcome {
         output: duplicate.clone(),
         success: false,
@@ -81,7 +101,7 @@ pub(crate) async fn prepare_tool_calls(
     let mut ordered_results: Vec<Option<(String, Option<String>, ToolExecutionOutcome)>> =
         (0..tool_calls.len()).map(|_| None).collect();
     let mut executable_indices: Vec<usize> = Vec::new();
-    let mut executable_calls: Vec<ParsedToolCall> = Vec::new();
+    let mut executable_calls: Vec<PreparedToolCall> = Vec::new();
     let mut prompt_approval_tool_signatures_this_round: HashSet<(String, String)> = HashSet::new();
 
     for (idx, call) in tool_calls.iter().enumerate() {
@@ -163,8 +183,16 @@ pub(crate) async fn prepare_tool_calls(
         if requires_prompt && tool_name == "shell" && !reentrant_agent_tool {
             let prompt_signature = tool_call_signature(&tool_name, &tool_args);
             if !prompt_approval_tool_signatures_this_round.insert(prompt_signature.clone()) {
-                let duplicate =
-                    record_duplicate_tool_call(ctx, &tool_name, &tool_args, iteration).await;
+                let duplicate = record_duplicate_tool_call(
+                    ctx,
+                    DuplicateToolCall {
+                        name: &tool_name,
+                        arguments: &tool_args,
+                        native_id: call.tool_call_id.as_deref(),
+                    },
+                    iteration,
+                )
+                .await;
                 ordered_results[idx] =
                     Some((tool_name.clone(), call.tool_call_id.clone(), duplicate));
                 continue;
@@ -195,6 +223,15 @@ pub(crate) async fn prepare_tool_calls(
                         )))
                         .await;
                 }
+                emit_dispatch_failure(
+                    ctx.event_tx,
+                    RejectedDispatch {
+                        name: &tool_name,
+                        id: call.tool_call_id.as_deref(),
+                    },
+                    &repeated,
+                )
+                .await;
                 anyhow::bail!("{repeated}");
             }
         }
@@ -220,8 +257,16 @@ pub(crate) async fn prepare_tool_calls(
         let dedup_exempt =
             ctx.dedup_exempt_tools.iter().any(|e| e == &tool_name) || reentrant_agent_tool;
         if dedup_enabled && !dedup_exempt && !seen_tool_signatures.insert(signature) {
-            let duplicate =
-                record_duplicate_tool_call(ctx, &tool_name, &tool_args, iteration).await;
+            let duplicate = record_duplicate_tool_call(
+                ctx,
+                DuplicateToolCall {
+                    name: &tool_name,
+                    arguments: &tool_args,
+                    native_id: call.tool_call_id.as_deref(),
+                },
+                iteration,
+            )
+            .await;
             ordered_results[idx] = Some((tool_name.clone(), call.tool_call_id.clone(), duplicate));
             continue;
         }
@@ -272,20 +317,11 @@ pub(crate) async fn prepare_tool_calls(
         }
 
         executable_indices.push(idx);
-        let call_id = super::events::resolve_tool_call_id(&ParsedToolCall {
-            name: tool_name.clone(),
-            arguments: tool_args.clone(),
-            tool_call_id: call.tool_call_id.clone(),
-        });
-        // Pin the resolved id onto the executable call so the pending ToolCall
-        // and the terminal ToolResult (both emitted by the executor at dispatch
-        // and completion) share one correlation id, even for id-less
-        // text-protocol calls.
-        executable_calls.push(ParsedToolCall {
+        executable_calls.push(PreparedToolCall::new(ParsedToolCall {
             name: tool_name,
             arguments: tool_args,
-            tool_call_id: Some(call_id),
-        });
+            tool_call_id: call.tool_call_id.clone(),
+        }));
     }
 
     Ok(PreparedToolCalls {
