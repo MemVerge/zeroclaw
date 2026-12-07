@@ -140,6 +140,9 @@ pub struct AnthropicModelProvider {
     /// Serialized verbatim as Anthropic's top-level `output_config.effort`.
     /// Independent of per-request thinking.
     reasoning_effort: Option<String>,
+    /// Structured-output format forwarded verbatim as Anthropic's top-level
+    /// `output_config.format`. Independent of reasoning effort.
+    output_format: Option<serde_json::Value>,
     /// Stream tool-input deltas as they are generated instead of waiting for
     /// Anthropic to buffer and validate the complete JSON object.
     eager_input_streaming: bool,
@@ -220,9 +223,17 @@ enum ThinkingDisplay {
     Summarized,
 }
 
+/// Anthropic's top-level `output_config`. Both fields are optional: a request
+/// may carry reasoning effort, a structured-output format, or both.
 #[derive(Debug, Serialize)]
 struct OutputConfig {
-    effort: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+    /// Verbatim `output_config.format`, e.g. `{"type":"json_schema","schema":{…}}`.
+    /// The API validates the schema itself and rejects unsupported keywords with
+    /// a 400, so this provider passes the value through unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Default)]
@@ -561,6 +572,7 @@ pub struct AnthropicBuilder {
     max_tokens: Option<u32>,
     timeout_secs: Option<u64>,
     reasoning_effort: Option<String>,
+    output_format: Option<serde_json::Value>,
     eager_input_streaming: bool,
     extra_headers: std::collections::HashMap<String, String>,
     response_observer: Option<ResponseMetadataObserver>,
@@ -614,6 +626,18 @@ impl AnthropicBuilder {
         self
     }
 
+    /// Constrain the response with Anthropic's structured outputs, serialized
+    /// verbatim as the top-level `output_config.format` — e.g.
+    /// `{"type":"json_schema","schema":{…}}`.
+    ///
+    /// The API compiles the schema into a grammar and rejects unsupported
+    /// keywords with a 400, so no schema validation happens here. Independent
+    /// of `reasoning_effort`; either may be set without the other.
+    pub fn output_format(mut self, format: Option<serde_json::Value>) -> Self {
+        self.output_format = format;
+        self
+    }
+
     /// Ask Anthropic to stream tool input without server-side JSON buffering.
     /// Callers enabling this must reject malformed accumulated arguments.
     pub fn eager_input_streaming(mut self) -> Self {
@@ -645,6 +669,7 @@ impl AnthropicBuilder {
                 .timeout_secs
                 .unwrap_or(zeroclaw_api::model_provider::BASELINE_TIMEOUT_SECS),
             reasoning_effort: self.reasoning_effort,
+            output_format: self.output_format,
             eager_input_streaming: self.eager_input_streaming,
             extra_headers: crate::extra_headers::typed_extra_headers(
                 &self.extra_headers,
@@ -666,10 +691,20 @@ impl AnthropicModelProvider {
             max_tokens: None,
             timeout_secs: None,
             reasoning_effort: None,
+            output_format: None,
             eager_input_streaming: false,
             extra_headers: std::collections::HashMap::new(),
             response_observer: None,
         }
+    }
+
+    /// The top-level `output_config` for this provider, or `None` when neither
+    /// reasoning effort nor a structured-output format is configured, so an
+    /// unconfigured provider keeps omitting the field entirely.
+    fn output_config(&self) -> Option<OutputConfig> {
+        let effort = self.reasoning_effort.clone();
+        let format = self.output_format.clone();
+        (effort.is_some() || format.is_some()).then_some(OutputConfig { effort, format })
     }
 
     fn is_setup_token(token: &str) -> bool {
@@ -2239,10 +2274,7 @@ impl ModelProvider for AnthropicModelProvider {
             tool_choice: None,
             stream: None,
             thinking: None,
-            output_config: self
-                .reasoning_effort
-                .clone()
-                .map(|effort| OutputConfig { effort }),
+            output_config: self.output_config(),
         };
 
         let mut request = self
@@ -2359,10 +2391,7 @@ impl ModelProvider for AnthropicModelProvider {
             tool_choice,
             stream: None,
             thinking: thinking_config,
-            output_config: self
-                .reasoning_effort
-                .clone()
-                .map(|effort| OutputConfig { effort }),
+            output_config: self.output_config(),
         };
 
         let req = self
@@ -2565,10 +2594,7 @@ impl ModelProvider for AnthropicModelProvider {
             tool_choice,
             stream: Some(true),
             thinking: thinking_config,
-            output_config: self
-                .reasoning_effort
-                .clone()
-                .map(|effort| OutputConfig { effort }),
+            output_config: self.output_config(),
         };
 
         let body = match Self::build_streaming_request(&native_request) {
@@ -3892,7 +3918,8 @@ data: {\"type\":\"message_stop\"}\n\n";
             stream: None,
             thinking: None,
             output_config: Some(OutputConfig {
-                effort: "high".to_string(),
+                effort: Some("high".to_string()),
+                format: None,
             }),
         };
         let json = serde_json::to_string(&req).unwrap();
@@ -3921,6 +3948,66 @@ data: {\"type\":\"message_stop\"}\n\n";
             !json.contains("output_config"),
             "output_config should be omitted when None, got: {json}"
         );
+    }
+
+    #[test]
+    fn output_config_serializes_format_without_effort() {
+        let format = serde_json::json!({
+            "type": "json_schema",
+            "schema": {
+                "type": "object",
+                "properties": {"title": {"type": "string"}},
+                "required": ["title"],
+                "additionalProperties": false
+            }
+        });
+        let req = NativeChatRequest {
+            model: "claude-opus-5".to_string(),
+            max_tokens: 4096,
+            system: None,
+            messages: vec![],
+            temperature: None,
+            tools: None,
+            tool_choice: None,
+            stream: None,
+            thinking: None,
+            output_config: Some(OutputConfig {
+                effort: None,
+                format: Some(format.clone()),
+            }),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(
+            parsed["output_config"].get("effort").is_none(),
+            "effort should be omitted when unset, got: {json}"
+        );
+        assert_eq!(parsed["output_config"]["format"], format);
+    }
+
+    #[test]
+    fn output_config_is_none_without_effort_or_format() {
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .build();
+
+        assert!(
+            provider.output_config().is_none(),
+            "an empty output_config object must not be sent"
+        );
+    }
+
+    #[test]
+    fn output_config_carries_format_without_effort() {
+        let format = serde_json::json!({"type": "json_schema", "schema": {"type": "object"}});
+        let provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .output_format(Some(format.clone()))
+            .build();
+
+        let config = provider.output_config().expect("output_config");
+        assert!(config.effort.is_none());
+        assert_eq!(config.format, Some(format));
     }
 
     #[test]
@@ -4014,6 +4101,80 @@ data: {\"type\":\"message_stop\"}\n\n";
         assert_eq!(
             body["output_config"]["effort"], "high",
             "output_config.effort should reach the wire, got: {}",
+            body["output_config"]
+        );
+
+        server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn output_format_reaches_wire_via_chat_with_system() {
+        use axum::{Json, Router, routing::post};
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+
+        let captured: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let captured_clone = captured.clone();
+
+        let app = Router::new().route(
+            "/v1/messages",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let cap = captured_clone.clone();
+                async move {
+                    *cap.lock() = Some(body);
+                    Json(serde_json::json!({
+                        "id": "msg_test",
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "{\"title\":\"ok\"}"}],
+                        "model": "claude-opus-5",
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 10, "output_tokens": 1}
+                    }))
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = zeroclaw_spawn::spawn!(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let format = serde_json::json!({
+            "type": "json_schema",
+            "schema": {
+                "type": "object",
+                "properties": {"title": {"type": "string"}},
+                "required": ["title"],
+                "additionalProperties": false
+            }
+        });
+        let model_provider = AnthropicModelProvider::builder("test")
+            .credential(Some("test-key"))
+            .base_url(&format!("http://{addr}"))
+            .output_format(Some(format.clone()))
+            .build();
+
+        let result = model_provider
+            .chat_with_system(None, "hi", "claude-opus-5", None)
+            .await;
+        assert!(
+            result.is_ok(),
+            "chat_with_system failed: {:?}",
+            result.err()
+        );
+
+        let body = captured.lock().take().expect("No request captured");
+        assert_eq!(
+            body["output_config"]["format"], format,
+            "output_config.format should reach the wire, got: {}",
+            body["output_config"]
+        );
+        assert!(
+            body["output_config"].get("effort").is_none(),
+            "effort should stay absent when only a format is configured, got: {}",
             body["output_config"]
         );
 
@@ -4956,6 +5117,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             max_tokens: 4096,
             timeout_secs: 120,
             reasoning_effort: None,
+            output_format: None,
             eager_input_streaming: false,
             extra_headers: Vec::new(),
             response_observer: None,
