@@ -73,6 +73,8 @@ pub struct OpenAiCompatibleModelProvider {
     /// Extra HTTP headers to include in all API requests.
     extra_headers: std::collections::HashMap<String, String>,
     response_observer: Option<ResponseMetadataObserver>,
+    /// Send one invisible text delta when streaming response headers arrive.
+    response_started_liveness: bool,
     request_headers: Option<RequestHeaders>,
     /// Optional reasoning effort for GPT-5/Codex-compatible backends.
     reasoning_effort: Option<String>,
@@ -343,6 +345,8 @@ pub struct OpenAiCompatibleBuilder {
     timeout_secs: Option<u64>,
     extra_headers: std::collections::HashMap<String, String>,
     response_observer: Option<ResponseMetadataObserver>,
+    /// Send one invisible text delta when streaming response headers arrive.
+    response_started_liveness: bool,
     request_headers: Option<RequestHeaders>,
     reasoning_effort: Option<String>,
     /// Set to `Some(false)` by
@@ -372,6 +376,13 @@ impl OpenAiCompatibleBuilder {
     /// Observe selected model-response headers without changing the request.
     pub fn response_observer(mut self, observer: Option<ResponseMetadataObserver>) -> Self {
         self.response_observer = observer;
+        self
+    }
+
+    /// Opt in to one invisible text delta when a streaming response's
+    /// successful headers arrive (see [`crate::response_started`]).
+    pub fn response_started_liveness(mut self) -> Self {
+        self.response_started_liveness = true;
         self
     }
 
@@ -612,6 +623,7 @@ impl OpenAiCompatibleBuilder {
             timeout_secs: self.timeout_secs.unwrap_or(120),
             extra_headers: self.extra_headers,
             response_observer: self.response_observer,
+            response_started_liveness: self.response_started_liveness,
             request_headers: self.request_headers,
             reasoning_effort: self.reasoning_effort,
             replay_assistant_reasoning: self.replay_assistant_reasoning_override.unwrap_or(true),
@@ -650,6 +662,7 @@ impl OpenAiCompatibleModelProvider {
             timeout_secs: None,
             extra_headers: std::collections::HashMap::new(),
             response_observer: None,
+            response_started_liveness: false,
             request_headers: None,
             reasoning_effort: None,
             replay_assistant_reasoning_override: None,
@@ -3660,6 +3673,15 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
                         status, error
                     ))))
                     .await;
+                return;
+            }
+
+            if !crate::response_started::send_response_started(
+                &tx,
+                provider.response_started_liveness,
+            )
+            .await
+            {
                 return;
             }
 

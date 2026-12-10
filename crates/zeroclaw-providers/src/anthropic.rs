@@ -146,6 +146,8 @@ pub struct AnthropicModelProvider {
     /// Stream tool-input deltas as they are generated instead of waiting for
     /// Anthropic to buffer and validate the complete JSON object.
     eager_input_streaming: bool,
+    /// Send one invisible text delta when streaming response headers arrive.
+    response_started_liveness: bool,
     /// Caller-supplied headers stamped on every request (validated once at
     /// build time; see `extra_headers`). Applied per request rather than as
     /// client default headers so the pooled runtime proxy client stays shared.
@@ -574,6 +576,7 @@ pub struct AnthropicBuilder {
     reasoning_effort: Option<String>,
     output_format: Option<serde_json::Value>,
     eager_input_streaming: bool,
+    response_started_liveness: bool,
     extra_headers: std::collections::HashMap<String, String>,
     response_observer: Option<ResponseMetadataObserver>,
 }
@@ -645,6 +648,13 @@ impl AnthropicBuilder {
         self
     }
 
+    /// Opt in to one invisible text delta when a streaming response's
+    /// successful headers arrive (see [`crate::response_started`]).
+    pub fn response_started_liveness(mut self) -> Self {
+        self.response_started_liveness = true;
+        self
+    }
+
     /// Extra HTTP headers to send on every request, e.g. a host's per-turn
     /// correlation tags. Invalid entries are skipped with a warning, as on the
     /// compatible provider; names this provider sets itself (`x-api-key`,
@@ -671,6 +681,7 @@ impl AnthropicBuilder {
             reasoning_effort: self.reasoning_effort,
             output_format: self.output_format,
             eager_input_streaming: self.eager_input_streaming,
+            response_started_liveness: self.response_started_liveness,
             extra_headers: crate::extra_headers::typed_extra_headers(
                 &self.extra_headers,
                 crate::extra_headers::ReservedHeaders::ANTHROPIC,
@@ -693,6 +704,7 @@ impl AnthropicModelProvider {
             reasoning_effort: None,
             output_format: None,
             eager_input_streaming: false,
+            response_started_liveness: false,
             extra_headers: std::collections::HashMap::new(),
             response_observer: None,
         }
@@ -2610,6 +2622,7 @@ impl ModelProvider for AnthropicModelProvider {
         let extra_headers = self.extra_headers.clone();
         let response_observer = self.response_observer.clone();
         let emit_tool_input_liveness = self.eager_input_streaming;
+        let response_started_liveness = self.response_started_liveness;
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(64);
 
@@ -2670,6 +2683,10 @@ impl ModelProvider for AnthropicModelProvider {
                 return;
             }
 
+            if !crate::response_started::send_response_started(&tx, response_started_liveness).await
+            {
+                return;
+            }
             Self::parse_anthropic_sse(response, &tx, emit_tool_input_liveness).await;
         });
 
@@ -5119,6 +5136,7 @@ data: {\"type\":\"message_stop\"}\n\n";
             reasoning_effort: None,
             output_format: None,
             eager_input_streaming: false,
+            response_started_liveness: false,
             extra_headers: Vec::new(),
             response_observer: None,
         };
