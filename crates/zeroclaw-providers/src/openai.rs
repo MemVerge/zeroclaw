@@ -994,12 +994,24 @@ fn prepare_stream_chunk(chunk: &StreamChunk, count_tokens: bool) -> StreamChunk 
     }
 }
 
+/// Per-request options for [`run_responses_sse`].
+#[derive(Default)]
+pub(crate) struct ResponsesSseOptions {
+    pub(crate) count_tokens: bool,
+    pub(crate) response_observer: Option<ResponseMetadataObserver>,
+    pub(crate) response_started_liveness: bool,
+}
+
 pub(crate) async fn run_responses_sse(
     request_builder: reqwest::RequestBuilder,
     tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
-    count_tokens: bool,
-    response_observer: Option<ResponseMetadataObserver>,
+    options: ResponsesSseOptions,
 ) {
+    let ResponsesSseOptions {
+        count_tokens,
+        response_observer,
+        response_started_liveness,
+    } = options;
     let mut observation = begin_request(&response_observer);
     let http_response = match request_builder.send().await {
         Ok(r) => r,
@@ -1021,6 +1033,10 @@ pub(crate) async fn run_responses_sse(
                 "OpenAI API error ({status}): {sanitized}"
             ))))
             .await;
+        return;
+    }
+
+    if !crate::response_started::send_response_started(tx, response_started_liveness).await {
         return;
     }
 
@@ -1135,6 +1151,8 @@ pub struct OpenAiResponsesModelProvider {
     timeout_secs: u64,
     extra_headers: std::collections::HashMap<String, String>,
     response_observer: Option<ResponseMetadataObserver>,
+    /// Send one invisible text delta when streaming response headers arrive.
+    response_started_liveness: bool,
 }
 
 /// Typed builder for [`OpenAiResponsesModelProvider`].
@@ -1157,12 +1175,20 @@ pub struct OpenAiResponsesBuilder {
     timeout_secs: Option<u64>,
     extra_headers: std::collections::HashMap<String, String>,
     response_observer: Option<ResponseMetadataObserver>,
+    response_started_liveness: bool,
 }
 
 impl OpenAiResponsesBuilder {
     /// Observe selected model-response headers without changing the request.
     pub fn response_observer(mut self, observer: Option<ResponseMetadataObserver>) -> Self {
         self.response_observer = observer;
+        self
+    }
+
+    /// Opt in to one invisible text delta when a streaming response's
+    /// successful headers arrive (see [`crate::response_started`]).
+    pub fn response_started_liveness(mut self) -> Self {
+        self.response_started_liveness = true;
         self
     }
 
@@ -1244,6 +1270,7 @@ impl OpenAiResponsesBuilder {
             timeout_secs: self.timeout_secs.unwrap_or(120),
             extra_headers: self.extra_headers,
             response_observer: self.response_observer,
+            response_started_liveness: self.response_started_liveness,
         }
     }
 }
@@ -1262,6 +1289,7 @@ impl OpenAiResponsesModelProvider {
             timeout_secs: None,
             extra_headers: std::collections::HashMap::new(),
             response_observer: None,
+            response_started_liveness: false,
         }
     }
 
@@ -1487,6 +1515,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
         let client = self.streaming_client();
         let extra_headers = self.build_streaming_headers();
         let response_observer = self.response_observer.clone();
+        let response_started_liveness = self.response_started_liveness;
         let alias = ::zeroclaw_log::debug_enabled().then(|| self.alias.clone());
 
         let (tx, rx) = tokio::sync::mpsc::channel::<StreamResult<StreamEvent>>(100);
@@ -1539,7 +1568,12 @@ impl ModelProvider for OpenAiResponsesModelProvider {
                 .header("Accept", "text/event-stream")
                 .json(&req);
 
-            run_responses_sse(request_builder, &tx, count_tokens, response_observer).await;
+            let sse_options = ResponsesSseOptions {
+                count_tokens,
+                response_observer,
+                response_started_liveness,
+            };
+            run_responses_sse(request_builder, &tx, sse_options).await;
         });
 
         let guard = AbortOnDrop::new(handle.abort_handle());

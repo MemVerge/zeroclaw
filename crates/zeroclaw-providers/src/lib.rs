@@ -26,6 +26,9 @@ pub mod openrouter_catalog;
 pub mod pricing;
 pub mod reliable;
 pub mod response_metadata;
+pub mod response_started;
+#[cfg(test)]
+mod response_started_route_tests;
 pub mod router;
 pub(crate) mod stream_guard;
 pub mod telnyx;

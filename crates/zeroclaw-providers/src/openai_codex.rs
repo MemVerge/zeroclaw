@@ -1709,7 +1709,11 @@ impl ModelProvider for OpenAiCodexModelProvider {
                 )
                 .json(&request);
 
-            crate::openai::run_responses_sse(request_builder, &tx, count_tokens, None).await;
+            let sse_options = crate::openai::ResponsesSseOptions {
+                count_tokens,
+                ..Default::default()
+            };
+            crate::openai::run_responses_sse(request_builder, &tx, sse_options).await;
         });
 
         let guard = AbortOnDrop::new(handle.abort_handle());
