@@ -2564,21 +2564,12 @@ pub async fn run(
                                     .with_category(::zeroclaw_log::EventCategory::Agent),
                                     "Context overflow in interactive loop, attempting recovery"
                                 );
-                                let taken = std::mem::take(&mut history);
                                 let recovery_budget = eff_model_context_window * 9 / 10;
-                                let result = crate::agent::history_trim::trim_to_recent_turns(
-                                    taken,
+                                if let Some(result) = crate::agent::history_trim::trim_for_overflow(
+                                    &history,
                                     recovery_budget,
-                                );
-                                if result.trimmed {
-                                    let mut trimmed = result.history;
-                                    let system_count =
-                                        trimmed.iter().take_while(|m| m.role == "system").count();
-                                    trimmed.insert(
-                                        system_count,
-                                        crate::agent::history_trim::breadcrumb(),
-                                    );
-                                    history = trimmed;
+                                ) {
+                                    history = result.history;
                                     {
                                         let __zc_trim_span = ::zeroclaw_log::info_span!(
                                             target: "zeroclaw_log_internal_scope",
@@ -2605,12 +2596,12 @@ pub async fn run(
                                     }
                                     continue;
                                 }
-                                history = result.history;
                                 let system_floor =
                                     crate::agent::history::estimate_system_floor_tokens(&history);
                                 let context_token_budget =
                                     agent.resolved.effective_context_budget();
-                                let floor_exceeds_budget = system_floor >= context_token_budget;
+                                let floor_exceeds_budget =
+                                    context_token_budget > 0 && system_floor >= context_token_budget;
                                 {
                                     let __zc_trim_span = ::zeroclaw_log::info_span!(
                                         target: "zeroclaw_log_internal_scope",
@@ -2647,7 +2638,7 @@ pub async fn run(
                                             )
                                             .with_category(::zeroclaw_log::EventCategory::Agent)
                                             .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                                            "Context overflow but only one turn remains; cannot trim further"
+                                            "Context overflow: whole-turn trimming cannot reduce the input"
                                         );
                                     }
                                 }
@@ -13747,7 +13738,7 @@ Let me check the result."#;
 
     #[test]
     fn cli_outer_recovery_trims_below_model_window_with_headroom() {
-        use crate::agent::history_trim::trim_to_recent_turns;
+        use crate::agent::history_trim::trim_for_overflow;
 
         let model_context_window: usize = 32_000;
         let recovery_budget = model_context_window * 9 / 10; // 28_800
@@ -13764,10 +13755,12 @@ Let me check the result."#;
             "fixture must overflow the window: got {tokens_before}"
         );
 
-        let result = trim_to_recent_turns(history, recovery_budget);
-        assert!(
-            result.trimmed,
-            "recovery must trim when the estimate exceeds the 90% budget"
+        let result = trim_for_overflow(&history, recovery_budget)
+            .expect("recovery must trim when the estimate exceeds the 90% budget");
+        assert!(result.trimmed);
+        assert_eq!(
+            result.tokens_after,
+            super::estimate_history_tokens(&result.history)
         );
         assert!(
             result.tokens_after <= recovery_budget,
