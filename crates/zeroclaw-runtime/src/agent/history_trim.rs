@@ -128,18 +128,41 @@ fn is_system(msg: &ChatMessage) -> bool {
 /// keeping leading system messages and at least the most recent whole turn.
 /// When `budget_tokens` is zero the history is returned untouched.
 pub fn trim_to_recent_turns(history: Vec<ChatMessage>, budget_tokens: usize) -> TrimResult {
-    let total_turns = count_turns(&history);
     let tokens_before = estimate_history_tokens(&history);
+    if let Some(result) = trim_candidate(&history, budget_tokens, tokens_before) {
+        return result;
+    }
+    TrimResult {
+        kept_turns: count_turns(&history),
+        history,
+        dropped_messages: 0,
+        dropped_turns: 0,
+        tokens_before,
+        tokens_after: tokens_before,
+        trimmed: false,
+    }
+}
+
+/// Only retry an overflow if the complete proposed history costs less. The
+/// user-role breadcrumb itself can be the only turn the trimmer dropped.
+pub(crate) fn trim_for_overflow(
+    history: &[ChatMessage],
+    budget_tokens: usize,
+) -> Option<TrimResult> {
+    let tokens_before = estimate_history_tokens(history);
+    let mut result = trim_candidate(history, budget_tokens, tokens_before)?;
+    insert_breadcrumb_deduped(&mut result.history);
+    result.tokens_after = estimate_history_tokens(&result.history);
+    (result.tokens_after < tokens_before).then_some(result)
+}
+
+fn trim_candidate(
+    history: &[ChatMessage],
+    budget_tokens: usize,
+    tokens_before: usize,
+) -> Option<TrimResult> {
     if budget_tokens == 0 || tokens_before <= budget_tokens {
-        return TrimResult {
-            history,
-            dropped_messages: 0,
-            dropped_turns: 0,
-            kept_turns: total_turns,
-            tokens_before,
-            tokens_after: tokens_before,
-            trimmed: false,
-        };
+        return None;
     }
 
     let leading_system = history.iter().take_while(|m| is_system(m)).count();
@@ -154,15 +177,7 @@ pub fn trim_to_recent_turns(history: Vec<ChatMessage>, budget_tokens: usize) -> 
         .collect();
 
     if boundaries.len() <= 1 {
-        return TrimResult {
-            history,
-            dropped_messages: 0,
-            dropped_turns: 0,
-            kept_turns: total_turns,
-            tokens_before,
-            tokens_after: tokens_before,
-            trimmed: false,
-        };
+        return None;
     }
 
     let mut start = 0usize;
@@ -177,25 +192,17 @@ pub fn trim_to_recent_turns(history: Vec<ChatMessage>, budget_tokens: usize) -> 
     }
 
     if start == 0 {
-        return TrimResult {
-            history,
-            dropped_messages: 0,
-            dropped_turns: 0,
-            kept_turns: total_turns,
-            tokens_before,
-            tokens_after: tokens_before,
-            trimmed: false,
-        };
+        return None;
     }
 
     let dropped_messages = start;
     let dropped_turns = boundaries.iter().filter(|&&b| b < start).count();
     let mut kept = system;
     kept.extend_from_slice(&body[start..]);
-    let kept_turns = total_turns - dropped_turns;
+    let kept_turns = boundaries.len() - dropped_turns;
     let tokens_after = estimate_history_tokens(&kept);
 
-    TrimResult {
+    Some(TrimResult {
         history: kept,
         dropped_messages,
         dropped_turns,
@@ -203,7 +210,7 @@ pub fn trim_to_recent_turns(history: Vec<ChatMessage>, budget_tokens: usize) -> 
         tokens_before,
         tokens_after,
         trimmed: true,
-    }
+    })
 }
 
 pub fn trim_to_reported_budget(
@@ -312,6 +319,13 @@ mod tests {
         assert!(trimmed.history[1].content_sources.is_empty());
         assert_eq!(trimmed.history[2].content_sources, [source(2, 3)]);
         assert_eq!(trimmed.history[3].content_sources, [source(3, 3)]);
+    }
+
+    #[test]
+    fn overflow_rejects_a_different_history_with_the_same_cost() {
+        let old = ChatMessage::user("a".repeat(breadcrumb().content.len()));
+        let history = vec![old, ChatMessage::user("current")];
+        assert!(trim_for_overflow(&history, 1).is_none());
     }
 
     fn sys(c: &str) -> ChatMessage {

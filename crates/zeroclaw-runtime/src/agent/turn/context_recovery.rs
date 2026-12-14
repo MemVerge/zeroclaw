@@ -3,7 +3,7 @@
 use super::context::TurnCtx;
 use super::outcome::is_tool_loop_cancelled;
 use crate::agent::history::estimate_history_tokens;
-use crate::agent::history_trim::trim_to_recent_turns;
+use crate::agent::history_trim::trim_for_overflow;
 use crate::observability::{Observer, ObserverEvent};
 use std::time::Instant;
 use zeroclaw_providers::ChatMessage;
@@ -74,38 +74,20 @@ pub(crate) async fn try_recover_context_overflow(
         // One rule: drop oldest whole turns until we are under a budget
         // forced below the current size. Never splits a tool_use/tool_result
         // pair, never silently shrinks a result. Whole turns or nothing.
-        let tokens_now = estimate_history_tokens(history);
-        let budget = tokens_now.saturating_mul(2) / 3;
-        let owned = std::mem::take(history);
-        let result = trim_to_recent_turns(owned, budget);
-        let trimmed = result.trimmed;
-        let dropped_turns = result.dropped_turns;
-        let dropped_messages = result.dropped_messages;
-        let kept_turns = result.kept_turns;
-        let tokens_after = result.tokens_after;
-        let mut recovered_history = result.history;
-        if trimmed {
-            // Insert the same model-visible breadcrumb the turn-boundary path
-            // uses, after the leading system messages, so the retried provider
-            // call tells the model earlier turns were dropped (never silent to
-            // the model, not just to clients).
-            let system_count = recovered_history
-                .iter()
-                .take_while(|m| m.role == "system")
-                .count();
-            recovered_history.insert(system_count, crate::agent::history_trim::breadcrumb());
-        }
-        *history = recovered_history;
-        if trimmed {
+        let budget = estimate_history_tokens(history).saturating_mul(2) / 3;
+        if let Some(result) = trim_for_overflow(history, budget) {
+            *history = result.history;
+            let dropped_messages = result.dropped_messages;
+            let kept_turns = result.kept_turns;
             ::zeroclaw_log::record!(
                 INFO,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
                     .with_category(::zeroclaw_log::EventCategory::Agent)
                     .with_attrs(::serde_json::json!({
-                        "dropped_turns": dropped_turns,
+                        "dropped_turns": result.dropped_turns,
                         "dropped_messages": dropped_messages,
-                        "tokens_before": tokens_now,
-                        "tokens_after": tokens_after,
+                        "tokens_before": result.tokens_before,
+                        "tokens_after": result.tokens_after,
                     })),
                 "Context recovery: dropped oldest whole turns, retrying"
             );
@@ -131,7 +113,7 @@ pub(crate) async fn try_recover_context_overflow(
         }
 
         let system_floor = crate::agent::history::estimate_system_floor_tokens(history);
-        if system_floor >= context_token_budget {
+        if context_token_budget > 0 && system_floor >= context_token_budget {
             ::zeroclaw_log::record!(
                 ERROR,
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
@@ -153,7 +135,7 @@ pub(crate) async fn try_recover_context_overflow(
                 ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
                     .with_category(::zeroclaw_log::EventCategory::Agent)
                     .with_outcome(::zeroclaw_log::EventOutcome::Failure),
-                "Context overflow unrecoverable: only one turn left, cannot trim further"
+                "Context overflow unrecoverable: whole-turn trimming cannot reduce the input"
             );
         }
     }
@@ -210,6 +192,71 @@ mod tests {
             }
             other => panic!("expected HistoryTrimmed, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn repeated_overflow_does_not_retry_by_replacing_the_breadcrumb() {
+        let mut history = vec![
+            ChatMessage::system("system"),
+            ChatMessage::user("old question"),
+            ChatMessage::assistant("x".repeat(4000)),
+            ChatMessage::user("compare the documents"),
+            ChatMessage::assistant(
+                r#"{"content":null,"tool_calls":[{"id":"page","name":"read","arguments":"{}"}]}"#,
+            ),
+            ChatMessage::tool(r#"{"tool_call_id":"page","content":"receipt"}"#),
+        ];
+        let err = anyhow::Error::msg("maximum context length exceeded");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let before = estimate_history_tokens(&history);
+        let current_turn = serde_json::to_value(&history[3..]).unwrap();
+
+        assert!(
+            try_recover_context_overflow(&mut history, &err, 0, Some(&tx), &NoopObserver, 0).await
+        );
+        assert!(estimate_history_tokens(&history) < before);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(zeroclaw_api::agent::TurnEvent::HistoryTrimmed {
+                dropped_messages: 2,
+                ..
+            })
+        ));
+        assert_eq!(
+            history[1].content,
+            crate::agent::history_trim::breadcrumb().content
+        );
+        assert_eq!(serde_json::to_value(&history[2..]).unwrap(), current_turn);
+
+        let retry = serde_json::to_value(&history).unwrap();
+        assert!(
+            !try_recover_context_overflow(&mut history, &err, 1, Some(&tx), &NoopObserver, 0).await
+        );
+        assert_eq!(serde_json::to_value(&history).unwrap(), retry);
+        assert!(
+            rx.try_recv().is_err(),
+            "no second trim event without progress"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_breadcrumb_larger_than_the_dropped_turn_leaves_history_intact() {
+        let mut history = vec![
+            ChatMessage::user("hi"),
+            ChatMessage::assistant("ok"),
+            ChatMessage::user("x".repeat(4000)),
+        ];
+        let err = anyhow::Error::msg("maximum context length exceeded");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+
+        let recovered =
+            try_recover_context_overflow(&mut history, &err, 0, Some(&tx), &NoopObserver, 0).await;
+
+        assert!(!recovered);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].content, "hi");
+        assert_eq!(history[1].content, "ok");
     }
 
     #[tokio::test]
