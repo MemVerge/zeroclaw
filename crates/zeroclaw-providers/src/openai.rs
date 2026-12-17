@@ -884,6 +884,8 @@ struct ResponsesApiRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     store: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    include: Option<[&'static str; 1]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     instructions: Option<String>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -911,6 +913,33 @@ fn responses_api_reasoning(effort: Option<&str>) -> Option<ResponsesApiReasoning
         effort: effort.to_string(),
         summary: "auto",
     })
+}
+
+fn replay_include(store: Option<bool>, has_tools: bool) -> Option<[&'static str; 1]> {
+    (store == Some(false) && has_tools).then_some(["reasoning.encrypted_content"])
+}
+
+// The replay envelope replaces the ordinary tool calls on the next request.
+// Keep the ordinary path when the provider returned only a partial output list.
+fn responses_replay(output: &[serde_json::Value], calls: &[ProviderToolCall]) -> Option<String> {
+    if calls.is_empty()
+        || !output.iter().any(|item| {
+            item["type"] == "reasoning"
+                && item["encrypted_content"]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty())
+        })
+    {
+        return None;
+    }
+    let ids = output
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .map(|item| item["call_id"].as_str());
+    if !ids.eq(calls.iter().map(|call| Some(call.id.as_str()))) {
+        return None;
+    }
+    crate::openai_codex::encode_responses_history_items(output, true)
 }
 
 fn has_responses_tools(tools: Option<&[ResponsesToolSpec]>) -> bool {
@@ -1089,6 +1118,16 @@ pub(crate) async fn run_responses_sse(
     }
 
     let stop = responses_finish_stop(&state);
+    // Emit once, after completed/done have settled the ordered output list.
+    if stop.is_some()
+        && let Some(replay) = responses_replay(&state.output_items, &state.collected_tool_calls)
+        && tx
+            .send(Ok(StreamEvent::ReasoningContent(replay)))
+            .await
+            .is_err()
+    {
+        return;
+    }
 
     if !state.saw_text_delta
         && let Some(text) = state.fallback_text.filter(|t| !t.is_empty())
@@ -1280,6 +1319,7 @@ impl OpenAiResponsesModelProvider {
             model: model.to_string(),
             input,
             store: self.store,
+            include: replay_include(self.store, has_tools),
             instructions,
             stream,
             tools,
@@ -1449,11 +1489,12 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             return Err(super::api_error("OpenAI", response).await);
         }
         let body: ResponsesApiBody = response.json().await?;
+        let tool_calls = extract_responses_api_tool_calls(&body);
         Ok(ProviderChatResponse {
             text: extract_responses_api_text(&body),
-            tool_calls: extract_responses_api_tool_calls(&body),
+            reasoning_content: responses_replay(&body.output, &tool_calls),
+            tool_calls,
             usage: parse_responses_usage(body.usage.as_ref()),
-            reasoning_content: None,
         })
     }
 
@@ -1505,6 +1546,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
                 model,
                 input,
                 store,
+                include: replay_include(store, has_tools),
                 instructions,
                 stream: true,
                 tools,
@@ -3070,3 +3112,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "openai_replay_tests.rs"]
+mod replay_tests;

@@ -289,7 +289,10 @@ fn is_replayable_responses_output_item(item: &Value) -> bool {
     )
 }
 
-fn encode_responses_history_items(output_items: &[Value], has_tool_calls: bool) -> Option<String> {
+pub(crate) fn encode_responses_history_items(
+    output_items: &[Value],
+    has_tool_calls: bool,
+) -> Option<String> {
     if !has_tool_calls {
         return None;
     }
