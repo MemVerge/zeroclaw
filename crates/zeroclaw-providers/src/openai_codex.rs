@@ -289,7 +289,10 @@ fn is_replayable_responses_output_item(item: &Value) -> bool {
     )
 }
 
-fn encode_responses_history_items(output_items: &[Value], has_tool_calls: bool) -> Option<String> {
+pub(crate) fn encode_responses_history_items(
+    output_items: &[Value],
+    has_tool_calls: bool,
+) -> Option<String> {
     if !has_tool_calls {
         return None;
     }
@@ -313,6 +316,75 @@ fn encode_responses_history_items(output_items: &[Value], has_tool_calls: bool) 
         "items": replay_items,
     }))
     .ok()
+}
+
+/// Match replayed `function_call` items to parsed calls one-to-one by unique
+/// `call_id`. Parallel call events may arrive in a different order than the
+/// provider's final output list, so identity is compared as a set and the
+/// final output order is preserved for replay.
+fn replay_calls_match_output(output_items: &[Value], calls: &[ProviderToolCall]) -> bool {
+    if calls.is_empty() || calls.iter().any(|call| call.id.is_empty()) {
+        return false;
+    }
+    let mut calls_by_id = HashMap::with_capacity(calls.len());
+    for call in calls {
+        if calls_by_id.insert(call.id.as_str(), call).is_some() {
+            return false;
+        }
+    }
+    let mut matched_ids = HashSet::with_capacity(calls.len());
+    for item in output_items
+        .iter()
+        .filter(|item| response_item_type(item) == Some("function_call"))
+    {
+        let Some(call_id) = item
+            .get("call_id")
+            .and_then(Value::as_str)
+            .filter(|call_id| !call_id.is_empty())
+        else {
+            return false;
+        };
+        let Some(call) = calls_by_id.get(call_id) else {
+            return false;
+        };
+        if item.get("name").and_then(Value::as_str) != Some(call.name.as_str())
+            || item.get("arguments").and_then(Value::as_str) != Some(call.arguments.as_str())
+            || !matched_ids.insert(call_id)
+        {
+            return false;
+        }
+    }
+    matched_ids.len() == calls.len()
+}
+
+pub(crate) fn encode_responses_replay(
+    output_items: &[Value],
+    calls: &[ProviderToolCall],
+) -> Option<String> {
+    if !replay_calls_match_output(output_items, calls) {
+        return None;
+    }
+    encode_responses_history_items(output_items, true)
+}
+
+/// Revalidate a decoded replay envelope against the current assistant calls
+/// before sending. History cleanup can prune calls after encoding, and replay
+/// items must not bypass outbound tool-argument normalization.
+fn replay_items_match_current_calls(items: &[Value], calls: &[ProviderToolCall]) -> bool {
+    if !replay_calls_match_output(items, calls) {
+        return false;
+    }
+    items
+        .iter()
+        .filter(|item| response_item_type(item) == Some("function_call"))
+        .all(|item| {
+            let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+            let arguments = item
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            crate::compatible::sanitize_tool_arguments(name, arguments) == arguments
+        })
 }
 
 fn decode_responses_history_items(reasoning_content: &str) -> Option<Vec<Value>> {
@@ -400,7 +472,9 @@ pub(crate) fn build_responses_input(messages: &[ChatMessage]) -> (String, Vec<Va
                         .and_then(Value::as_str)
                         .and_then(decode_responses_history_items);
 
-                    if let Some(items) = responses_history_items {
+                    if let Some(items) = responses_history_items
+                        && replay_items_match_current_calls(&items, &parsed_calls)
+                    {
                         if let Some(content) = content
                             && !items
                                 .iter()
@@ -592,8 +666,7 @@ fn extract_responses_tool_calls(response: &ResponsesResponse) -> Vec<ProviderToo
 
 fn responses_turn_from_response(response: &ResponsesResponse) -> ResponsesTurnResult {
     let tool_calls = extract_responses_tool_calls(response);
-    let reasoning_content =
-        encode_responses_history_items(&response.output, !tool_calls.is_empty());
+    let reasoning_content = encode_responses_replay(&response.output, &tool_calls);
 
     ResponsesTurnResult {
         text: extract_responses_text(response),
@@ -1023,9 +1096,9 @@ fn parse_sse_turn(body: &str) -> anyhow::Result<ResponsesTurnResult> {
         } else {
             state.fallback_text
         },
-        reasoning_content: encode_responses_history_items(
+        reasoning_content: encode_responses_replay(
             &state.output_items,
-            !state.collected_tool_calls.is_empty(),
+            &state.collected_tool_calls,
         ),
         tool_calls: state.collected_tool_calls,
         usage: state.usage,
