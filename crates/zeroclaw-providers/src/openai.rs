@@ -918,9 +918,6 @@ fn replay_include(store: Option<bool>, has_tools: bool) -> Option<[&'static str;
 // The replay envelope replaces the ordinary tool calls on the next request.
 // Keep the ordinary path when the provider returned only a partial output list.
 fn responses_replay(output: &[serde_json::Value], calls: &[ProviderToolCall]) -> Option<String> {
-    if calls.is_empty() || calls.iter().any(|call| call.id.is_empty()) {
-        return None;
-    }
     let has_encrypted_reasoning = output.iter().any(|item| {
         item["type"] == "reasoning"
             && item["encrypted_content"]
@@ -930,24 +927,7 @@ fn responses_replay(output: &[serde_json::Value], calls: &[ProviderToolCall]) ->
     if !has_encrypted_reasoning {
         return None;
     }
-    let output_ids = output
-        .iter()
-        .filter(|item| item["type"] == "function_call")
-        .map(|item| {
-            item["call_id"]
-                .as_str()
-                .filter(|call_id| !call_id.is_empty())
-        })
-        .collect::<Vec<_>>();
-    if output_ids.len() != calls.len()
-        || !output_ids
-            .iter()
-            .zip(calls)
-            .all(|(output_id, call)| *output_id == Some(call.id.as_str()))
-    {
-        return None;
-    }
-    crate::openai_codex::encode_responses_history_items(output, true)
+    crate::openai_codex::encode_responses_replay(output, calls)
 }
 
 fn has_responses_tools(tools: Option<&[ResponsesToolSpec]>) -> bool {
