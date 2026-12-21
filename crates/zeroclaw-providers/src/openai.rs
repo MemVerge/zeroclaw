@@ -83,17 +83,11 @@ struct Choice {
 struct ResponseMessage {
     #[serde(default)]
     content: Option<String>,
-    /// Reasoning/thinking models may return output in `reasoning_content`.
-    #[serde(default)]
-    reasoning_content: Option<String>,
 }
 
 impl ResponseMessage {
     fn effective_content(&self) -> String {
-        match &self.content {
-            Some(c) if !c.is_empty() => c.clone(),
-            _ => self.reasoning_content.clone().unwrap_or_default(),
-        }
+        self.content.clone().unwrap_or_default()
     }
 }
 
@@ -173,6 +167,10 @@ struct NativeToolCall {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     kind: Option<String>,
     function: NativeFunctionCall,
+    /// Opaque provider fields that must round-trip unchanged (e.g. Gemini
+    /// `thoughtSignature` carried as `extra_content.google.thought_signature`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extra_content: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -222,10 +220,7 @@ struct NativeResponseMessage {
 
 impl NativeResponseMessage {
     fn effective_content(&self) -> Option<String> {
-        match &self.content {
-            Some(c) if !c.is_empty() => Some(c.clone()),
-            _ => self.reasoning_content.clone(),
-        }
+        self.content.clone().filter(|content| !content.is_empty())
     }
 }
 
@@ -411,6 +406,7 @@ impl OpenAiModelProvider {
                                     ),
                                     name,
                                 },
+                                extra_content: tc.extra_content,
                             }
                         })
                         .collect::<Vec<_>>();
@@ -481,7 +477,7 @@ impl OpenAiModelProvider {
                 id: tc.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
                 name: tc.function.name,
                 arguments: tc.function.arguments,
-                extra_content: None,
+                extra_content: tc.extra_content,
             })
             .collect::<Vec<_>>();
 
@@ -884,6 +880,8 @@ struct ResponsesApiRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     store: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    include: Option<[&'static str; 1]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     instructions: Option<String>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -911,6 +909,45 @@ fn responses_api_reasoning(effort: Option<&str>) -> Option<ResponsesApiReasoning
         effort: effort.to_string(),
         summary: "auto",
     })
+}
+
+fn replay_include(store: Option<bool>, has_tools: bool) -> Option<[&'static str; 1]> {
+    (store == Some(false) && has_tools).then_some(["reasoning.encrypted_content"])
+}
+
+// The replay envelope replaces the ordinary tool calls on the next request.
+// Keep the ordinary path when the provider returned only a partial output list.
+fn responses_replay(output: &[serde_json::Value], calls: &[ProviderToolCall]) -> Option<String> {
+    if calls.is_empty() || calls.iter().any(|call| call.id.is_empty()) {
+        return None;
+    }
+    let has_encrypted_reasoning = output.iter().any(|item| {
+        item["type"] == "reasoning"
+            && item["encrypted_content"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+    });
+    if !has_encrypted_reasoning {
+        return None;
+    }
+    let output_ids = output
+        .iter()
+        .filter(|item| item["type"] == "function_call")
+        .map(|item| {
+            item["call_id"]
+                .as_str()
+                .filter(|call_id| !call_id.is_empty())
+        })
+        .collect::<Vec<_>>();
+    if output_ids.len() != calls.len()
+        || !output_ids
+            .iter()
+            .zip(calls)
+            .all(|(output_id, call)| *output_id == Some(call.id.as_str()))
+    {
+        return None;
+    }
+    crate::openai_codex::encode_responses_history_items(output, true)
 }
 
 fn has_responses_tools(tools: Option<&[ResponsesToolSpec]>) -> bool {
@@ -1089,6 +1126,16 @@ pub(crate) async fn run_responses_sse(
     }
 
     let stop = responses_finish_stop(&state);
+    // Emit once, after completed/done have settled the ordered output list.
+    if stop.is_some()
+        && let Some(replay) = responses_replay(&state.output_items, &state.collected_tool_calls)
+        && tx
+            .send(Ok(StreamEvent::ReasoningContent(replay)))
+            .await
+            .is_err()
+    {
+        return;
+    }
 
     if !state.saw_text_delta
         && let Some(text) = state.fallback_text.filter(|t| !t.is_empty())
@@ -1280,6 +1327,7 @@ impl OpenAiResponsesModelProvider {
             model: model.to_string(),
             input,
             store: self.store,
+            include: replay_include(self.store, has_tools),
             instructions,
             stream,
             tools,
@@ -1449,11 +1497,12 @@ impl ModelProvider for OpenAiResponsesModelProvider {
             return Err(super::api_error("OpenAI", response).await);
         }
         let body: ResponsesApiBody = response.json().await?;
+        let tool_calls = extract_responses_api_tool_calls(&body);
         Ok(ProviderChatResponse {
             text: extract_responses_api_text(&body),
-            tool_calls: extract_responses_api_tool_calls(&body),
+            reasoning_content: responses_replay(&body.output, &tool_calls),
+            tool_calls,
             usage: parse_responses_usage(body.usage.as_ref()),
-            reasoning_content: None,
         })
     }
 
@@ -1505,6 +1554,7 @@ impl ModelProvider for OpenAiResponsesModelProvider {
                 model,
                 input,
                 store,
+                include: replay_include(store, has_tools),
                 instructions,
                 stream: true,
                 tools,
@@ -2358,18 +2408,18 @@ mod tests {
     // ----------------------------------------------------------
 
     #[test]
-    fn reasoning_content_fallback_empty_content() {
-        let json = r#"{"choices":[{"message":{"content":"","reasoning_content":"Thinking..."}}]}"#;
-        let resp: ChatResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(resp.choices[0].message.effective_content(), "Thinking...");
-    }
-
-    #[test]
-    fn reasoning_content_fallback_null_content() {
-        let json =
-            r#"{"choices":[{"message":{"content":null,"reasoning_content":"Thinking..."}}]}"#;
-        let resp: ChatResponse = serde_json::from_str(json).unwrap();
-        assert_eq!(resp.choices[0].message.effective_content(), "Thinking...");
+    fn reasoning_content_is_not_visible_text() {
+        for content in ["\"\"", "null"] {
+            let json = format!(
+                r#"{{"choices":[{{"message":{{"content":{content},"reasoning_content":"Thinking..."}}}}]}}"#
+            );
+            let resp: ChatResponse = serde_json::from_str(&json).unwrap();
+            assert_eq!(resp.choices[0].message.effective_content(), "");
+            let resp: NativeChatResponse = serde_json::from_str(&json).unwrap();
+            let msg = &resp.choices[0].message;
+            assert_eq!(msg.effective_content(), None);
+            assert_eq!(msg.reasoning_content.as_deref(), Some("Thinking..."));
+        }
     }
 
     #[test]
@@ -2380,12 +2430,69 @@ mod tests {
     }
 
     #[test]
-    fn native_response_reasoning_content_fallback() {
-        let json =
-            r#"{"choices":[{"message":{"content":"","reasoning_content":"Native thinking"}}]}"#;
-        let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
-        let msg = &resp.choices[0].message;
-        assert_eq!(msg.effective_content(), Some("Native thinking".to_string()));
+    fn cache_aware_provider_round_trips_tool_extra_content() {
+        let raw = serde_json::json!({
+            "choices": [{"message": {
+                "content": null,
+                "reasoning_content": "private thought",
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
+                        "extra_content": {"google": {"thought_signature": "sig_1"}}
+                    },
+                    {
+                        "id": "call_2",
+                        "type": "function",
+                        "function": {"name": "lookup", "arguments": "{}"},
+                        "extra_content": {"google": {"thought_signature": "sig_2"}}
+                    }
+                ]
+            }}]
+        });
+        let resp: NativeChatResponse = serde_json::from_value(raw).unwrap();
+        let message = resp.choices.into_iter().next().unwrap().message;
+        let parsed = OpenAiModelProvider::parse_native_response(message);
+
+        assert_eq!(parsed.text, None);
+        assert_eq!(parsed.reasoning_content.as_deref(), Some("private thought"));
+        assert_eq!(
+            parsed.tool_calls[0].extra_content,
+            Some(serde_json::json!({"google": {"thought_signature": "sig_1"}}))
+        );
+        assert_eq!(
+            parsed.tool_calls[1].extra_content,
+            Some(serde_json::json!({"google": {"thought_signature": "sig_2"}}))
+        );
+
+        let history = ChatMessage::assistant(
+            serde_json::json!({
+                "content": null,
+                "tool_calls": parsed.tool_calls,
+                "reasoning_content": parsed.reasoning_content,
+            })
+            .to_string(),
+        );
+        let native = OpenAiModelProvider::convert_messages(&[history]);
+        let msg = &native[0];
+        assert_eq!(msg.content, None);
+        assert_eq!(msg.reasoning_content.as_deref(), Some("private thought"));
+        let calls = msg.tool_calls.as_ref().expect("tool calls must replay");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[0].extra_content,
+            Some(serde_json::json!({"google": {"thought_signature": "sig_1"}}))
+        );
+        assert_eq!(
+            calls[1].extra_content,
+            Some(serde_json::json!({"google": {"thought_signature": "sig_2"}}))
+        );
+        let wire = serde_json::to_value(msg).expect("native message serializes");
+        assert_eq!(
+            wire["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig_1"
+        );
     }
 
     #[test]
@@ -3070,3 +3177,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "openai_replay_tests.rs"]
+mod replay_tests;
