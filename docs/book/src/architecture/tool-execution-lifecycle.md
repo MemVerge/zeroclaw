@@ -153,8 +153,10 @@ Parallel execution is allowed only when:
 - no call in the batch requires approval;
 - the batch does not contain `tool_search`.
 
-Otherwise calls run sequentially. Sequential dispatch checks cancellation
-before each call and stops dispatching the tail when cancelled. Parallel
+Otherwise calls run sequentially. Sequential dispatch checks cancellation and a
+requested graceful stop before each call and stops dispatching the tail when
+either fires. A graceful stop that is already pending before a wave starts
+skips the whole wave and goes straight to the tools-free wrap-up. Parallel
 dispatch can finish some siblings while others are interrupted; completed calls
 keep their real terminal result, and only unfinished calls get an interrupted
 result.
