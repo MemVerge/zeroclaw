@@ -13,7 +13,9 @@ use zeroclaw_api::agent::{ToolArtifact, TurnEvent};
 
 // Items that still live in `loop_` — import via the parent module.
 use super::loop_::{ParsedToolCall, ToolLoopCancelled, is_tool_loop_cancelled, scrub_credentials};
-use super::turn::{ModelSwitchCallback, TurnMeta, scope_model_switch_state};
+use super::turn::{
+    ModelSwitchCallback, TurnMeta, requested_graceful_stop, scope_model_switch_state,
+};
 
 pub(crate) mod dispatch_failure;
 use dispatch_failure::{RejectedDispatch, report_dispatch_failure, unavailable_tool_reason};
@@ -543,7 +545,9 @@ pub(crate) async fn execute_tools_sequential(
     let mut slots: Vec<Option<ToolExecutionOutcome>> = Vec::with_capacity(tool_calls.len());
 
     for call in tool_calls {
-        if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
+        if cancellation_token.is_some_and(CancellationToken::is_cancelled)
+            || requested_graceful_stop().is_some()
+        {
             break;
         }
         let outcome = match execute_one_tool(

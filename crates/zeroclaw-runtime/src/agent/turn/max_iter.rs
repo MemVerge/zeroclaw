@@ -972,6 +972,8 @@ mod graceful_stop_loop_tests {
     struct WaveThenFinalizerProvider {
         tools_none: Arc<Mutex<Vec<bool>>>,
         calls: Arc<AtomicUsize>,
+        wave: Vec<ToolCall>,
+        request_stop_on_first_call: Option<Arc<GracefulStopSignal>>,
     }
 
     #[async_trait]
@@ -1005,12 +1007,17 @@ mod graceful_stop_loop_tests {
                 .expect("tools_none lock")
                 .push(request.tools.is_none());
             match n {
-                0 => Ok(ChatResponse {
-                    text: None,
-                    tool_calls: vec![native_call("a", "search_a"), native_call("b", "search_b")],
-                    usage: None,
-                    reasoning_content: None,
-                }),
+                0 => {
+                    if let Some(signal) = &self.request_stop_on_first_call {
+                        signal.request(GracefulStopReason::NoProgress);
+                    }
+                    Ok(ChatResponse {
+                        text: None,
+                        tool_calls: self.wave.clone(),
+                        usage: None,
+                        reasoning_content: None,
+                    })
+                }
                 1 => Ok(ChatResponse {
                     text: Some(FINALIZER_TEXT.to_string()),
                     tool_calls: Vec::new(),
@@ -1105,6 +1112,8 @@ mod graceful_stop_loop_tests {
         let provider = WaveThenFinalizerProvider {
             tools_none: Arc::clone(&tools_none),
             calls: Arc::clone(&provider_calls),
+            wave: vec![native_call("a", "search_a"), native_call("b", "search_b")],
+            request_stop_on_first_call: None,
         };
         let signal = Arc::new(GracefulStopSignal::new());
         let search_a_calls = Arc::new(AtomicUsize::new(0));
@@ -1204,6 +1213,179 @@ mod graceful_stop_loop_tests {
             }
         }
         assert_eq!(emitted, FINALIZER_TEXT);
+    }
+
+    async fn run_graceful_loop(
+        provider: &dyn ModelProvider,
+        tools_registry: &[Box<dyn Tool>],
+        signal: Arc<GracefulStopSignal>,
+        parallel_tools: bool,
+    ) -> (String, Vec<ChatMessage>) {
+        let mut history = vec![ChatMessage::user("research this")];
+        let observer = NoopObserver;
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let approval_cfg = zeroclaw_config::schema::RiskProfileConfig {
+            level: crate::security::AutonomyLevel::Full,
+            ..zeroclaw_config::schema::RiskProfileConfig::default()
+        };
+        let approval_mgr = crate::approval::ApprovalManager::from_risk_profile(&approval_cfg);
+        let result = zeroclaw_api::GRACEFUL_STOP
+            .scope(
+                Some(signal),
+                run_tool_call_loop(ToolLoop {
+                    parent_agent_alias: None,
+                    sop_reassembly: None,
+                    exec: ResolvedAgentExecution {
+                        model_access: ResolvedModelAccess {
+                            model_provider: provider,
+                            provider_name: "mock-provider",
+                            model: "mock-model",
+                            temperature: Some(0.0),
+                        },
+                        tools_registry,
+                        observer: &observer,
+                        silent: true,
+                        approval: Some(&approval_mgr),
+                        multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
+                        config: None,
+                        max_tool_iterations: 8,
+                        hooks: None,
+                        excluded_tools: &[],
+                        dedup_exempt_tools: &[],
+                        activated_tools: None,
+                        model_switch_callback: None,
+                        pacing: &zeroclaw_config::schema::PacingConfig::default(),
+                        strict_tool_parsing: false,
+                        parallel_tools,
+                        max_tool_result_chars: 0,
+                        context_token_budget: 0,
+                        receipt_generator: None,
+                        knobs: &LoopKnobs::default(),
+                    },
+                    history: &mut history,
+                    channel_name: "cli",
+                    channel_reply_target: None,
+                    cancellation_token: None,
+                    on_delta: None,
+                    shared_budget: None,
+                    channel: None,
+                    collected_receipts: None,
+                    event_tx: Some(event_tx),
+                    steering: None,
+                    new_messages_out: None,
+                    image_cache: None,
+                    memory: None,
+                    ingress: IngressContext::sub_turn(),
+                    agent_alias: None,
+                    turn_id: "graceful-loop-cut",
+                }),
+            )
+            .await
+            .expect("graceful loop should return a finalizer answer");
+        (result, history)
+    }
+
+    #[tokio::test]
+    async fn no_progress_stop_skips_unstarted_sequential_siblings() {
+        let tools_none = Arc::new(Mutex::new(Vec::new()));
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let signal = Arc::new(GracefulStopSignal::new());
+        let search_a_calls = Arc::new(AtomicUsize::new(0));
+        let search_b_calls = Arc::new(AtomicUsize::new(0));
+        let search_c_calls = Arc::new(AtomicUsize::new(0));
+        let provider = WaveThenFinalizerProvider {
+            tools_none: Arc::clone(&tools_none),
+            calls: Arc::clone(&provider_calls),
+            wave: vec![
+                native_call("a", "search_a"),
+                native_call("b", "search_b"),
+                native_call("c", "search_c"),
+            ],
+            request_stop_on_first_call: None,
+        };
+        let tools_registry: Vec<Box<dyn Tool>> = vec![
+            Box::new(SignalingTool {
+                name: "search_a",
+                calls: Arc::clone(&search_a_calls),
+                signal: Arc::clone(&signal),
+            }),
+            Box::new(CountingTool {
+                name: "search_b",
+                calls: Arc::clone(&search_b_calls),
+            }),
+            Box::new(CountingTool {
+                name: "search_c",
+                calls: Arc::clone(&search_c_calls),
+            }),
+        ];
+
+        let (result, history) = run_graceful_loop(&provider, &tools_registry, signal, false).await;
+
+        assert_eq!(search_a_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            search_b_calls.load(Ordering::SeqCst),
+            0,
+            "unstarted sibling must not run after the stop"
+        );
+        assert_eq!(search_c_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
+        let flags = tools_none.lock().expect("tools_none lock").clone();
+        assert_eq!(flags, vec![false, true], "wave then tools=None: {flags:?}");
+        assert!(
+            result.contains(FINALIZER_TEXT),
+            "returned text must include the finalizer answer: {result}"
+        );
+        let tool_messages: Vec<&str> = history
+            .iter()
+            .filter(|msg| msg.role == "tool")
+            .map(|msg| msg.content.as_str())
+            .collect();
+        for skipped_id in ["b", "c"] {
+            let paired = format!("\"tool_call_id\":\"{skipped_id}\"");
+            assert!(
+                tool_messages
+                    .iter()
+                    .any(|content| content.contains(&paired)),
+                "skipped sibling {skipped_id} must keep a paired tool result: {tool_messages:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_requested_during_model_call_skips_pending_parallel_wave() {
+        let tools_none = Arc::new(Mutex::new(Vec::new()));
+        let provider_calls = Arc::new(AtomicUsize::new(0));
+        let signal = Arc::new(GracefulStopSignal::new());
+        let search_a_calls = Arc::new(AtomicUsize::new(0));
+        let provider = WaveThenFinalizerProvider {
+            tools_none: Arc::clone(&tools_none),
+            calls: Arc::clone(&provider_calls),
+            wave: vec![native_call("a", "search_a")],
+            request_stop_on_first_call: Some(Arc::clone(&signal)),
+        };
+        let tools_registry: Vec<Box<dyn Tool>> = vec![Box::new(CountingTool {
+            name: "search_a",
+            calls: Arc::clone(&search_a_calls),
+        })];
+
+        let (result, history) = run_graceful_loop(&provider, &tools_registry, signal, true).await;
+
+        assert_eq!(
+            search_a_calls.load(Ordering::SeqCst),
+            0,
+            "a stop pending before dispatch must skip the whole wave"
+        );
+        assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
+        let flags = tools_none.lock().expect("tools_none lock").clone();
+        assert_eq!(flags, vec![false, true], "wave then tools=None: {flags:?}");
+        assert!(
+            result.contains(FINALIZER_TEXT),
+            "returned text must include the finalizer answer: {result}"
+        );
+        assert!(
+            history.iter().all(|msg| msg.role != "tool"),
+            "skipped wave must not append tool results: {history:?}"
+        );
     }
 
     struct NativeCapProvider {

@@ -993,6 +993,13 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
             return Ok(accumulated_display_text);
         }
 
+        // A graceful stop requested while the model was streaming must not
+        // start another wave: skip every pending tool call and wrap up now.
+        if let Some(reason) = requested_graceful_stop() {
+            graceful_reason = Some(reason);
+            break;
+        }
+
         // Relay only the portion of narration the live stream did not already
         // deliver: re-sending the whole thing duplicates it.
         if !display_text.is_empty() {
@@ -1086,6 +1093,14 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
         };
 
         let cancelled_mid_batch = executed_slots.iter().any(Option::is_none);
+        // A sequential wave cut short by a requested graceful stop still needs
+        // paired results for its skipped calls, but it wraps up instead of
+        // surfacing a hard cancellation.
+        let graceful_batch_cut = cancelled_mid_batch
+            && !cancellation_token
+                .as_ref()
+                .is_some_and(CancellationToken::is_cancelled)
+            && requested_graceful_stop().is_some();
 
         let mut executed_completed_indices: Vec<usize> = Vec::new();
         let mut executed_completed_calls = Vec::new();
@@ -1195,7 +1210,7 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
             use_native_tools,
         );
 
-        if cancelled_mid_batch {
+        if cancelled_mid_batch && !graceful_batch_cut {
             return Err(ToolLoopCancelled.into());
         }
 
