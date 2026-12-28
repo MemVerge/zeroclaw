@@ -838,6 +838,17 @@ async fn run_loop(mut p: ToolLoop<'_>, active: Option<ActiveTurn>) -> Result<Str
             }
             Err(e) => {
                 record_llm_failure(&ctx, llm_started_at, iteration, &e);
+                let can_finalize = iteration + 1 == max_iterations
+                    && request_tool_count > 0
+                    && knobs.max_iteration_behavior == MaxIterationBehavior::GracefulSummary;
+                // The host rejected the input before dispatch. Never trim or retry
+                // it as a provider failure. Only the tools-free request may fit.
+                if provider_call::is_input_capacity(&e) {
+                    if turn_state.active_turn.is_some() && can_finalize {
+                        break;
+                    }
+                    return Err(e);
+                }
                 let recovered = try_recover_context_overflow(
                     &mut turn_state,
                     &e,
@@ -849,10 +860,7 @@ async fn run_loop(mut p: ToolLoop<'_>, active: Option<ActiveTurn>) -> Result<Str
                 .await;
                 if let Err(reason) = recovered {
                     // Removing tools can still make the final request fit.
-                    if iteration + 1 == max_iterations
-                        && request_tool_count > 0
-                        && knobs.max_iteration_behavior == MaxIterationBehavior::GracefulSummary
-                    {
+                    if can_finalize {
                         break;
                     }
                     return Err(e.context(reason));

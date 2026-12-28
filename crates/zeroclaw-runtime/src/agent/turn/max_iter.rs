@@ -212,8 +212,18 @@ enum SummaryCall {
 }
 
 async fn await_finalizer_response(input: &GracefulFinishInput<'_>) -> SummaryCall {
+    // Match normal dispatch without removing hidden rows from replay or
+    // copying a potentially large, already well-ordered history.
+    let mut messages = std::borrow::Cow::Borrowed(input.history.as_slice());
+    if messages
+        .iter()
+        .find(|row| !row.is_system())
+        .is_some_and(|row| !row.is_user())
+    {
+        ChatMessage::sanitize_leading_turn_order(messages.to_mut());
+    }
     let summary_request = zeroclaw_providers::ChatRequest {
-        messages: input.history,
+        messages: &messages,
         tools: None,
         thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
             .try_with(Clone::clone)
@@ -280,7 +290,7 @@ where
 }
 
 fn is_budget_exceeded(error: &anyhow::Error) -> bool {
-    error.to_string().contains("Budget exceeded:")
+    super::provider_call::is_input_capacity(error) || error.to_string().contains("Budget exceeded:")
 }
 
 fn fail_finalizer_provider_error(
@@ -1235,6 +1245,12 @@ mod graceful_stop_loop_tests {
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
+            assert!(
+                !request
+                    .messages
+                    .iter()
+                    .any(|row| row.content == "hidden orphan")
+            );
             if request.tools.is_none() {
                 return Ok(ChatResponse {
                     text: Some(self.document.clone()),
@@ -1312,15 +1328,21 @@ mod graceful_stop_loop_tests {
             name: "lookup",
             calls: Arc::clone(&calls),
         })];
-        let mut history = vec![ChatMessage::user("question"), ChatMessage::user("feedback")];
+        let mut history = vec![
+            ChatMessage::system("system"),
+            ChatMessage::assistant("hidden orphan"),
+            ChatMessage::user("question"),
+            ChatMessage::user("feedback"),
+        ];
         let (tx, _rx) = mpsc::channel(16);
-        let result = run_native_cap(&provider, &tools, &mut history, &signal, tx, Some(0))
+        let result = run_native_cap(&provider, &tools, &mut history, &signal, tx, Some(2))
             .await
             .unwrap();
 
         assert_eq!(result, FINALIZER_TEXT);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(history[0].content, "question");
+        assert_eq!(history[1].content, "hidden orphan");
+        assert_eq!(history[2].content, "question");
         assert!(
             history
                 .iter()

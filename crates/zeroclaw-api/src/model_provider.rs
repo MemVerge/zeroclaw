@@ -428,6 +428,11 @@ pub enum StreamError {
     #[error("ModelProvider error: {0}")]
     ModelProvider(String),
 
+    /// Local input admission failed before dispatch. Removing tool schemas
+    /// may permit a final summary, but must not trigger a transport retry.
+    #[error("ModelProvider error: {0}")]
+    InputCapacity(String),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }

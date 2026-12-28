@@ -143,6 +143,12 @@ pub(crate) async fn consume_provider_streaming_response(
                     }
                     .into());
                 }
+                if matches!(
+                    err,
+                    zeroclaw_api::model_provider::StreamError::InputCapacity(_)
+                ) {
+                    return Err(err.into());
+                }
                 return Err(anyhow::Error::msg(message));
             }
         };
