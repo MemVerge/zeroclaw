@@ -1,12 +1,13 @@
 //! LLM-failure recording and in-loop context-overflow recovery.
 
+use super::TurnState;
 use super::context::TurnCtx;
 use super::outcome::is_tool_loop_cancelled;
 use crate::agent::history::estimate_history_tokens;
+use crate::agent::history_trim::ActiveTurnOverflow;
 use crate::agent::history_trim::trim_for_overflow;
 use crate::observability::{Observer, ObserverEvent};
 use std::time::Instant;
-use zeroclaw_providers::ChatMessage;
 
 /// Record a failed provider call: observer `LlmResponse` (failure) and the
 /// `llm_response` failure log line.
@@ -54,14 +55,21 @@ pub(crate) fn record_llm_failure(
     );
 }
 
-pub(crate) async fn try_recover_context_overflow(
-    history: &mut Vec<ChatMessage>,
+pub(super) async fn try_recover_context_overflow(
+    state: &mut TurnState<'_>,
     e: &anyhow::Error,
     iteration: usize,
     event_tx: Option<&tokio::sync::mpsc::Sender<zeroclaw_api::agent::TurnEvent>>,
     observer: &dyn Observer,
     context_token_budget: usize,
-) -> bool {
+) -> Result<bool, ActiveTurnOverflow> {
+    // An interrupted stream may mention context limits after emitting text.
+    // Leave partial-output handling and cancellation to the normal error path.
+    if state.active_turn.is_some()
+        && (e.is::<super::outcome::StreamInterruptedAfterOutput>() || is_tool_loop_cancelled(e))
+    {
+        return Ok(false);
+    }
     if zeroclaw_providers::reliable::is_context_window_exceeded(e) {
         ::zeroclaw_log::record!(
             WARN,
@@ -74,8 +82,13 @@ pub(crate) async fn try_recover_context_overflow(
         // One rule: drop oldest whole turns until we are under a budget
         // forced below the current size. Never splits a tool_use/tool_result
         // pair, never silently shrinks a result. Whole turns or nothing.
+        let history = &mut *state.history;
         let budget = estimate_history_tokens(history).saturating_mul(2) / 3;
-        if let Some(result) = trim_for_overflow(history, budget) {
+        let candidate = match &mut state.active_turn {
+            Some(active) => Some(active.trim(history, budget)?),
+            None => trim_for_overflow(history, budget, None).ok(),
+        };
+        if let Some(result) = candidate {
             *history = result.history;
             let dropped_messages = result.dropped_messages;
             let kept_turns = result.kept_turns;
@@ -109,7 +122,7 @@ pub(crate) async fn try_recover_context_overflow(
                 agent_alias: None,
                 turn_id: None,
             });
-            return true;
+            return Ok(true);
         }
 
         let system_floor = crate::agent::history::estimate_system_floor_tokens(history);
@@ -139,7 +152,7 @@ pub(crate) async fn try_recover_context_overflow(
             );
         }
     }
-    false
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -159,14 +172,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn protected_recovery_keeps_the_question_and_completed_exchange_before_host_feedback() {
+        let mut history = vec![
+            ChatMessage::system("policy"),
+            ChatMessage::user("older turn"),
+            ChatMessage::assistant("old answer ".repeat(40)),
+            ChatMessage::user("active question"),
+            ChatMessage::assistant(r#"{"tool_calls":[{"id":"a","name":"read","arguments":"{}"}]}"#),
+            ChatMessage::tool(
+                serde_json::json!({"tool_call_id":"a","content":"evidence ".repeat(500)})
+                    .to_string(),
+            ),
+            ChatMessage::user("host feedback"),
+        ];
+        let expected = serde_json::to_value(&history[3..]).unwrap();
+        let error = anyhow::Error::msg("maximum context length exceeded");
+        let mut state = TurnState::new(&mut history, None);
+        state.active_turn =
+            Some(crate::agent::history_trim::ActiveTurn::new(state.history, 3).unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let recovered =
+            try_recover_context_overflow(&mut state, &error, 1, Some(&tx), &NoopObserver, 0)
+                .await
+                .unwrap();
+        assert!(recovered);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(zeroclaw_api::agent::TurnEvent::HistoryTrimmed {
+                dropped_messages: 2,
+                kept_turns: 1,
+                ..
+            })
+        ));
+        let retry =
+            try_recover_context_overflow(&mut state, &error, 2, Some(&tx), &NoopObserver, 0).await;
+        assert_eq!(retry, Err(ActiveTurnOverflow::NoProgress));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(history[2].content, "active question");
+        assert_eq!(serde_json::to_value(&history[2..]).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn protected_overflow_after_visible_output_does_not_restart_the_stream() {
+        let mut history = overflowing_history();
+        let size = history.len();
+        let mut state = TurnState::new(&mut history, None);
+        state.active_turn =
+            Some(crate::agent::history_trim::ActiveTurn::new(state.history, size - 2).unwrap());
+        let error = super::super::outcome::StreamInterruptedAfterOutput {
+            partial_text: "already visible".into(),
+            message: "maximum context length exceeded".into(),
+        };
+        let recovered =
+            try_recover_context_overflow(&mut state, &error.into(), 1, None, &NoopObserver, 0)
+                .await;
+        assert_eq!(recovered, Ok(false));
+        assert_eq!(history.len(), size);
+    }
+
+    #[tokio::test]
     async fn recovery_emits_history_trimmed_event_on_trim() {
         let mut history = overflowing_history();
         let err = anyhow::Error::msg("maximum context length exceeded");
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let observer = NoopObserver;
 
+        let mut state = TurnState::new(&mut history, None);
         let recovered =
-            try_recover_context_overflow(&mut history, &err, 1, Some(&tx), &observer, 32_000).await;
+            try_recover_context_overflow(&mut state, &err, 1, Some(&tx), &observer, 32_000)
+                .await
+                .unwrap();
 
         assert!(recovered, "an overflowing history must trim and recover");
         // The retried history must carry the model-visible breadcrumb after the
@@ -212,7 +287,16 @@ mod tests {
         let current_turn = serde_json::to_value(&history[3..]).unwrap();
 
         assert!(
-            try_recover_context_overflow(&mut history, &err, 0, Some(&tx), &NoopObserver, 0).await
+            try_recover_context_overflow(
+                &mut TurnState::new(&mut history, None),
+                &err,
+                0,
+                Some(&tx),
+                &NoopObserver,
+                0
+            )
+            .await
+            .unwrap()
         );
         assert!(estimate_history_tokens(&history) < before);
         assert!(matches!(
@@ -230,7 +314,16 @@ mod tests {
 
         let retry = serde_json::to_value(&history).unwrap();
         assert!(
-            !try_recover_context_overflow(&mut history, &err, 1, Some(&tx), &NoopObserver, 0).await
+            !try_recover_context_overflow(
+                &mut TurnState::new(&mut history, None),
+                &err,
+                1,
+                Some(&tx),
+                &NoopObserver,
+                0
+            )
+            .await
+            .unwrap()
         );
         assert_eq!(serde_json::to_value(&history).unwrap(), retry);
         assert!(
@@ -249,8 +342,16 @@ mod tests {
         let err = anyhow::Error::msg("maximum context length exceeded");
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
 
-        let recovered =
-            try_recover_context_overflow(&mut history, &err, 0, Some(&tx), &NoopObserver, 0).await;
+        let recovered = try_recover_context_overflow(
+            &mut TurnState::new(&mut history, None),
+            &err,
+            0,
+            Some(&tx),
+            &NoopObserver,
+            0,
+        )
+        .await
+        .unwrap();
 
         assert!(!recovered);
         assert!(rx.try_recv().is_err());
@@ -275,8 +376,11 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let observer = NoopObserver;
 
+        let mut state = TurnState::new(&mut history, None);
         let recovered =
-            try_recover_context_overflow(&mut history, &err, 1, Some(&tx), &observer, 100).await;
+            try_recover_context_overflow(&mut state, &err, 1, Some(&tx), &observer, 100)
+                .await
+                .unwrap();
 
         assert!(
             !recovered,
@@ -302,8 +406,11 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let observer = NoopObserver;
 
+        let mut state = TurnState::new(&mut history, None);
         let recovered =
-            try_recover_context_overflow(&mut history, &err, 1, Some(&tx), &observer, 32_000).await;
+            try_recover_context_overflow(&mut state, &err, 1, Some(&tx), &observer, 32_000)
+                .await
+                .unwrap();
 
         assert!(!recovered, "a non-overflow error must not trigger recovery");
         assert!(rx.try_recv().is_err(), "no event on the non-overflow path");
@@ -334,8 +441,10 @@ mod tests {
         // Drain any pre-existing broadcast traffic from parallel tests.
         while rx.try_recv().is_ok() {}
 
-        let recovered =
-            try_recover_context_overflow(&mut history, &err, 1, None, &observer, budget).await;
+        let mut state = TurnState::new(&mut history, None);
+        let recovered = try_recover_context_overflow(&mut state, &err, 1, None, &observer, budget)
+            .await
+            .unwrap();
         assert!(!recovered, "floor-dominates overflow must not recover");
 
         // Read the emitted `context_floor_exceeds_budget` record within a 2s

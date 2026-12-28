@@ -2565,9 +2565,10 @@ pub async fn run(
                                     "Context overflow in interactive loop, attempting recovery"
                                 );
                                 let recovery_budget = eff_model_context_window * 9 / 10;
-                                if let Some(result) = crate::agent::history_trim::trim_for_overflow(
+                                if let Ok(result) = crate::agent::history_trim::trim_for_overflow(
                                     &history,
                                     recovery_budget,
+                                    None,
                                 ) {
                                     history = result.history;
                                     {
@@ -13755,7 +13756,7 @@ Let me check the result."#;
             "fixture must overflow the window: got {tokens_before}"
         );
 
-        let result = trim_for_overflow(&history, recovery_budget)
+        let result = trim_for_overflow(&history, recovery_budget, None)
             .expect("recovery must trim when the estimate exceeds the 90% budget");
         assert!(result.trimmed);
         assert_eq!(
