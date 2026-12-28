@@ -1243,6 +1243,9 @@ mod graceful_stop_loop_tests {
                     reasoning_content: None,
                 });
             }
+            if request.messages.iter().any(|row| row.role == "tool") {
+                anyhow::bail!("maximum context length exceeded");
+            }
             Ok(ChatResponse {
                 text: None,
                 tool_calls: vec![native_call("lookup", "lookup")],
@@ -1275,9 +1278,16 @@ mod graceful_stop_loop_tests {
         })];
         let mut history = vec![ChatMessage::user("write the document")];
         let (event_tx, mut event_rx) = mpsc::channel(8);
-        let result = run_native_cap(&provider, &tools_registry, &mut history, &signal, event_tx)
-            .await
-            .expect("native cap returns the model document");
+        let result = run_native_cap(
+            &provider,
+            &tools_registry,
+            &mut history,
+            &signal,
+            event_tx,
+            None,
+        )
+        .await
+        .expect("native cap returns the model document");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(signal.requested(), Some(GracefulStopReason::MaxIterations));
         assert_eq!(signal.wrap_up_instruction(), None);
@@ -1291,12 +1301,40 @@ mod graceful_stop_loop_tests {
         assert_eq!(emitted, document);
     }
 
+    #[tokio::test]
+    async fn protected_turn_at_cap_finalizes_without_repeating_a_completed_tool() {
+        let provider = NativeCapProvider {
+            document: FINALIZER_TEXT.into(),
+        };
+        let signal = Arc::new(GracefulStopSignal::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(CountingTool {
+            name: "lookup",
+            calls: Arc::clone(&calls),
+        })];
+        let mut history = vec![ChatMessage::user("question"), ChatMessage::user("feedback")];
+        let (tx, _rx) = mpsc::channel(16);
+        let result = run_native_cap(&provider, &tools, &mut history, &signal, tx, Some(0))
+            .await
+            .unwrap();
+
+        assert_eq!(result, FINALIZER_TEXT);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(history[0].content, "question");
+        assert!(
+            history
+                .iter()
+                .any(|row| row.role == "tool" && row.content.contains("lookup-out"))
+        );
+    }
+
     async fn run_native_cap(
         provider: &NativeCapProvider,
         tools_registry: &[Box<dyn Tool>],
         history: &mut Vec<ChatMessage>,
         signal: &Arc<GracefulStopSignal>,
         event_tx: mpsc::Sender<TurnEvent>,
+        protected: Option<usize>,
     ) -> anyhow::Result<String> {
         let observer = NoopObserver;
         let multimodal = zeroclaw_config::schema::MultimodalConfig::default();
@@ -1308,9 +1346,8 @@ mod graceful_stop_loop_tests {
         };
         let approval_mgr = crate::approval::ApprovalManager::from_risk_profile(&approval_cfg);
         zeroclaw_api::GRACEFUL_STOP
-            .scope(
-                Some(Arc::clone(signal)),
-                run_tool_call_loop(ToolLoop {
+            .scope(Some(Arc::clone(signal)), async {
+                let invocation = ToolLoop {
                     parent_agent_alias: None,
                     sop_reassembly: None,
                     exec: ResolvedAgentExecution {
@@ -1326,7 +1363,7 @@ mod graceful_stop_loop_tests {
                         approval: Some(&approval_mgr),
                         multimodal_config: &multimodal,
                         config: None,
-                        max_tool_iterations: 1,
+                        max_tool_iterations: if protected.is_some() { 2 } else { 1 },
                         hooks: None,
                         excluded_tools: &[],
                         dedup_exempt_tools: &[],
@@ -1356,8 +1393,12 @@ mod graceful_stop_loop_tests {
                     ingress: IngressContext::sub_turn(),
                     agent_alias: None,
                     turn_id: "native-cap",
-                }),
-            )
+                };
+                match protected {
+                    Some(start) => invocation.run_protecting_turn(start).await,
+                    None => run_tool_call_loop(invocation).await,
+                }
+            })
             .await
     }
 }

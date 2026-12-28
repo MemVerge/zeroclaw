@@ -1,6 +1,10 @@
 //! Whole-turn history trimming. One rule: keep the most recent whole turns
 //! that fit the token budget, drop the rest, never cut a turn in half.
 
+mod active_turn;
+pub(crate) use active_turn::ActiveTurn;
+pub use active_turn::ActiveTurnOverflow;
+
 use crate::agent::history::estimate_history_tokens;
 use zeroclaw_api::model_provider::ConversationMessage;
 use zeroclaw_providers::ChatMessage;
@@ -128,82 +132,60 @@ fn is_system(msg: &ChatMessage) -> bool {
 /// keeping leading system messages and at least the most recent whole turn.
 /// When `budget_tokens` is zero the history is returned untouched.
 pub fn trim_to_recent_turns(history: Vec<ChatMessage>, budget_tokens: usize) -> TrimResult {
-    let total_turns = count_turns(&history);
     let tokens_before = estimate_history_tokens(&history);
-    if budget_tokens == 0 || tokens_before <= budget_tokens {
-        return TrimResult {
-            history,
-            dropped_messages: 0,
-            dropped_turns: 0,
-            kept_turns: total_turns,
-            tokens_before,
-            tokens_after: tokens_before,
-            trimmed: false,
-        };
+    if let Some(result) = trim_candidate(&history, budget_tokens, tokens_before, None) {
+        return result;
     }
+    TrimResult {
+        kept_turns: count_turns(&history),
+        history,
+        dropped_messages: 0,
+        dropped_turns: 0,
+        tokens_before,
+        tokens_after: tokens_before,
+        trimmed: false,
+    }
+}
 
-    let leading_system = history.iter().take_while(|m| is_system(m)).count();
-    let system: Vec<ChatMessage> = history[..leading_system].to_vec();
-    let body = &history[leading_system..];
-
-    let boundaries: Vec<usize> = body
+fn trim_candidate(
+    history: &[ChatMessage],
+    budget: usize,
+    tokens_before: usize,
+    protected: Option<usize>,
+) -> Option<TrimResult> {
+    if budget == 0 || tokens_before <= budget {
+        return None;
+    }
+    let leading = history.iter().take_while(|row| is_system(row)).count();
+    let limit = protected.unwrap_or(history.len());
+    let boundaries: Vec<_> = history[..limit]
         .iter()
         .enumerate()
-        .filter(|(_, m)| is_turn_boundary(m))
-        .map(|(i, _)| i)
+        .filter_map(|(index, row)| is_turn_boundary(row).then_some(index))
+        .chain(protected)
         .collect();
 
-    if boundaries.len() <= 1 {
-        return TrimResult {
-            history,
-            dropped_messages: 0,
-            dropped_turns: 0,
-            kept_turns: total_turns,
-            tokens_before,
-            tokens_after: tokens_before,
-            trimmed: false,
-        };
-    }
-
-    let mut start = 0usize;
-    for &b in boundaries.iter().take(boundaries.len() - 1) {
-        let candidate_start = next_boundary_after(&boundaries, b);
-        let mut probe = system.clone();
-        probe.extend_from_slice(&body[candidate_start..]);
-        start = candidate_start;
-        if estimate_history_tokens(&probe) <= budget_tokens {
-            break;
+    // Price each discarded row once. No probe needs to clone a large live turn.
+    let mut from = leading;
+    let mut remaining = tokens_before;
+    for (dropped_turns, &start) in boundaries.iter().enumerate().skip(1) {
+        remaining -= estimate_history_tokens(&history[from..start]);
+        from = start;
+        if remaining <= budget || dropped_turns + 1 == boundaries.len() {
+            let mut kept = history[..leading].to_vec();
+            kept.extend_from_slice(&history[start..]);
+            return Some(TrimResult {
+                history: kept,
+                dropped_messages: start - leading,
+                dropped_turns,
+                kept_turns: boundaries.len() - dropped_turns,
+                tokens_before,
+                tokens_after: remaining,
+                trimmed: true,
+            });
         }
     }
-
-    if start == 0 {
-        return TrimResult {
-            history,
-            dropped_messages: 0,
-            dropped_turns: 0,
-            kept_turns: total_turns,
-            tokens_before,
-            tokens_after: tokens_before,
-            trimmed: false,
-        };
-    }
-
-    let dropped_messages = start;
-    let dropped_turns = boundaries.iter().filter(|&&b| b < start).count();
-    let mut kept = system;
-    kept.extend_from_slice(&body[start..]);
-    let kept_turns = total_turns - dropped_turns;
-    let tokens_after = estimate_history_tokens(&kept);
-
-    TrimResult {
-        history: kept,
-        dropped_messages,
-        dropped_turns,
-        kept_turns,
-        tokens_before,
-        tokens_after,
-        trimmed: true,
-    }
+    None
 }
 
 pub fn trim_to_reported_budget(
@@ -224,8 +206,7 @@ pub fn trim_to_reported_budget(
             trimmed: false,
         };
     }
-    let scaled =
-        (budget_tokens as u128 * estimated as u128 / reported_input_tokens as u128).max(1) as usize;
+    let scaled = reported_budget(budget_tokens, estimated, reported_input_tokens);
     let result = trim_to_recent_turns(history, scaled);
     let ratio = reported_input_tokens as f64 / estimated as f64;
     TrimResult {
@@ -235,12 +216,8 @@ pub fn trim_to_reported_budget(
     }
 }
 
-fn next_boundary_after(boundaries: &[usize], current: usize) -> usize {
-    boundaries
-        .iter()
-        .copied()
-        .find(|&b| b > current)
-        .unwrap_or(current)
+pub(crate) fn reported_budget(budget: usize, estimated: usize, reported: usize) -> usize {
+    (budget as u128 * estimated as u128 / reported as u128).max(1) as usize
 }
 
 fn count_turns(history: &[ChatMessage]) -> usize {
