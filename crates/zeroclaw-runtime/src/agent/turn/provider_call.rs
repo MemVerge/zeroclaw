@@ -588,7 +588,14 @@ mod stream_failure_tests {
         let error = outcome
             .chat_result
             .expect_err("stream error should be returned without fallback");
-        assert!(error.to_string().contains("stream failed"));
+        assert_eq!(
+            error.to_string(),
+            "model_provider stream error: ModelProvider error: stream failed"
+        );
+        assert!(matches!(
+            error.downcast_ref::<StreamError>(),
+            Some(StreamError::ModelProvider(message)) if message == "stream failed"
+        ));
         assert_eq!(provider.chat_calls.load(Ordering::SeqCst), 0);
     }
 
