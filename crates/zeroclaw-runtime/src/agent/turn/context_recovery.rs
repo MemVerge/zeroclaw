@@ -70,7 +70,11 @@ pub(super) async fn try_recover_context_overflow(
     {
         return Ok(false);
     }
-    if zeroclaw_providers::reliable::is_context_window_exceeded(e) {
+    let is_context_overflow = match &state.active_turn {
+        Some(active) => active.is_context_overflow,
+        None => zeroclaw_providers::reliable::is_context_window_exceeded,
+    };
+    if is_context_overflow(e) {
         ::zeroclaw_log::record!(
             WARN,
             ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Retry)
@@ -189,7 +193,7 @@ mod tests {
         let error = anyhow::Error::msg("maximum context length exceeded");
         let mut state = TurnState::new(&mut history, None);
         state.active_turn =
-            Some(crate::agent::history_trim::ActiveTurn::new(state.history, 3).unwrap());
+            Some(crate::agent::history_trim::ActiveTurn::new(state.history, 3, |_| true).unwrap());
         let (tx, mut rx) = tokio::sync::mpsc::channel(2);
         let recovered =
             try_recover_context_overflow(&mut state, &error, 1, Some(&tx), &NoopObserver, 0)
@@ -213,12 +217,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_classification_overrides_sdk_hints_in_both_directions() {
+        let mut history = overflowing_history();
+        let size = history.len();
+        let mut state = TurnState::new(&mut history, None);
+        let active =
+            crate::agent::history_trim::ActiveTurn::new(state.history, size - 2, |error| {
+                error.to_string() == "host input limit"
+            });
+        state.active_turn = Some(active.unwrap());
+        let quota = anyhow::Error::msg("daily quota: token limit exceeded");
+        let limit = anyhow::Error::msg("host input limit");
+        assert_eq!(
+            try_recover_context_overflow(&mut state, &quota, 0, None, &NoopObserver, 0).await,
+            Ok(false)
+        );
+        assert_eq!(state.history.len(), size);
+        assert_eq!(
+            try_recover_context_overflow(&mut state, &limit, 1, None, &NoopObserver, 0).await,
+            Ok(true)
+        );
+        assert!(state.history.len() < size);
+    }
+
+    #[tokio::test]
     async fn protected_overflow_after_visible_output_does_not_restart_the_stream() {
         let mut history = overflowing_history();
         let size = history.len();
         let mut state = TurnState::new(&mut history, None);
-        state.active_turn =
-            Some(crate::agent::history_trim::ActiveTurn::new(state.history, size - 2).unwrap());
+        state.active_turn = Some(
+            crate::agent::history_trim::ActiveTurn::new(state.history, size - 2, |_| {
+                panic!("partial output")
+            })
+            .unwrap(),
+        );
         let error = super::super::outcome::StreamInterruptedAfterOutput {
             partial_text: "already visible".into(),
             message: "maximum context length exceeded".into(),

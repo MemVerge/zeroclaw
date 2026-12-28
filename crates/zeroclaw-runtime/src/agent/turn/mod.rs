@@ -314,8 +314,16 @@ impl ToolLoop<'_> {
     /// Successful cuts emit `HistoryTrimmed` with their reason. `dropped_messages`
     /// counts removed working rows (including any old notice) before adding a new
     /// notice. `kept_turns` counts the entire protected suffix as one turn.
-    pub async fn run_protecting_turn(self, start: usize) -> Result<String> {
-        let active = ActiveTurn::new(self.history, start)?;
+    ///
+    /// The host classifies provider rejections using the same policy as its
+    /// request admission layer. Local capacity, cancellation and interrupted
+    /// output are handled separately before consulting this classifier.
+    pub async fn run_protecting_turn(
+        self,
+        start: usize,
+        is_context_overflow: fn(&anyhow::Error) -> bool,
+    ) -> Result<String> {
+        let active = ActiveTurn::new(self.history, start, is_context_overflow)?;
         run_loop(self, Some(active)).await
     }
 }
@@ -2408,7 +2416,7 @@ mod reported_budget_tests {
             ChatMessage::user("host"),
         ];
         let mut state = TurnState::new(&mut messages, None);
-        state.active_turn = Some(ActiveTurn::new(state.history, 7).unwrap());
+        state.active_turn = Some(ActiveTurn::new(state.history, 7, |_| false).unwrap());
         preflight_history_maintenance(state.history);
         let opening = state.trim_to_budget(1_000, None).unwrap();
         assert_eq!((opening.dropped_messages, opening.kept_turns), (2, 2));

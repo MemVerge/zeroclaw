@@ -15,16 +15,22 @@ pub enum ActiveTurnOverflow {
 /// system prompts. Only a committed cut changes the protected user's ordinal.
 pub(crate) struct ActiveTurn {
     prior_users: usize,
+    pub(crate) is_context_overflow: fn(&anyhow::Error) -> bool,
 }
 
 impl ActiveTurn {
-    pub(crate) fn new(history: &[ChatMessage], start: usize) -> anyhow::Result<Self> {
+    pub(crate) fn new(
+        history: &[ChatMessage],
+        start: usize,
+        is_context_overflow: fn(&anyhow::Error) -> bool,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             history.get(start).is_some_and(ChatMessage::is_user),
             "protected turn must start at an input user message (index {start})"
         );
         Ok(Self {
             prior_users: user_count(&history[..start]),
+            is_context_overflow,
         })
     }
 
@@ -69,15 +75,15 @@ mod tests {
             ChatMessage::tool("t"),
         ];
         for start in [0, 2, rows.len(), usize::MAX] {
-            assert!(ActiveTurn::new(&rows, start).is_err());
+            assert!(ActiveTurn::new(&rows, start, |_| false).is_err());
         }
-        assert!(ActiveTurn::new(&rows, 1).is_ok());
+        assert!(ActiveTurn::new(&rows, 1, |_| false).is_ok());
     }
 
     #[test]
     fn host_user_rows_do_not_authorize_a_retry_without_history() {
         let rows = [ChatMessage::user("question"), ChatMessage::user("feedback")];
-        let mut turn = ActiveTurn::new(&rows, 0).unwrap();
+        let mut turn = ActiveTurn::new(&rows, 0, |_| false).unwrap();
         assert!(matches!(
             turn.trim(&rows, 1),
             Err(ActiveTurnOverflow::NoEarlierTurn)
@@ -92,7 +98,7 @@ mod tests {
             breadcrumb(),
             ChatMessage::user("question"),
         ];
-        let mut turn = ActiveTurn::new(&rows, 3).unwrap();
+        let mut turn = ActiveTurn::new(&rows, 3, |_| false).unwrap();
         assert!(matches!(
             turn.trim(&rows, 1),
             Err(ActiveTurnOverflow::NoProgress)
@@ -106,7 +112,7 @@ mod tests {
             breadcrumb(),
             ChatMessage::user("feedback"),
         ];
-        let mut turn = ActiveTurn::new(&rows, 1).unwrap();
+        let mut turn = ActiveTurn::new(&rows, 1, |_| false).unwrap();
         let result = turn.trim(&rows, 1).unwrap();
         assert_eq!(result.history.len(), 2);
         assert_eq!(turn.prior_users, 0);
@@ -132,7 +138,7 @@ mod tests {
             },
             ChatMessage::user("host"),
         ];
-        let mut turn = ActiveTurn::new(&rows, 2).unwrap();
+        let mut turn = ActiveTurn::new(&rows, 2, |_| false).unwrap();
         let kept = turn.trim(&rows, 1).unwrap();
         assert_eq!((kept.dropped_messages, kept.kept_turns), (2, 1));
         assert_eq!(kept.history.len(), 3);

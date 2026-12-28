@@ -1417,7 +1417,13 @@ mod graceful_stop_loop_tests {
                     turn_id: "native-cap",
                 };
                 match protected {
-                    Some(start) => invocation.run_protecting_turn(start).await,
+                    Some(start) => {
+                        invocation
+                            .run_protecting_turn(start, |error| {
+                                error.to_string() == "maximum context length exceeded"
+                            })
+                            .await
+                    }
                     None => run_tool_call_loop(invocation).await,
                 }
             })

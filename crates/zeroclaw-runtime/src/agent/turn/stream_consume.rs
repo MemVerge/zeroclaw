@@ -149,7 +149,9 @@ pub(crate) async fn consume_provider_streaming_response(
                 ) {
                     return Err(err.into());
                 }
-                return Err(anyhow::Error::msg(message));
+                // Keep the provider error for host classification while preserving
+                // the existing display text for unprotected callers.
+                return Err(anyhow::Error::new(err).context(message));
             }
         };
         match event {
