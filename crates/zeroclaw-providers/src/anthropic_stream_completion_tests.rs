@@ -20,6 +20,110 @@ fn take_events(
     events
 }
 
+async fn parse_usage(lines: &[&str]) -> TokenUsage {
+    let frames = lines.join("\n\n") + "\n\n";
+    let (tx, mut rx) = mpsc::channel(16);
+    AnthropicModelProvider::parse_anthropic_sse_from_reader(frames.as_bytes(), &tx).await;
+    let events = take_events(&mut rx);
+    let [Ok(StreamEvent::Usage(usage)), Ok(StreamEvent::Final { .. })] = events.as_slice() else {
+        panic!("expected a single usage event before final, got {events:?}");
+    };
+    usage.clone()
+}
+
+#[tokio::test]
+async fn stream_usage_accepts_input_and_cache_only_on_delta() {
+    let usage = parse_usage(&[
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":0}}}"#,
+        r#"data: {"type":"message_delta","usage":{"input_tokens":602,"cache_read_input_tokens":6814,"cache_creation_input_tokens":292,"output_tokens":124}}"#,
+        r#"data: {"type":"message_stop"}"#,
+    ])
+    .await;
+    assert_eq!(usage.input_tokens, Some(7708));
+    assert_eq!(usage.cached_input_tokens, Some(6814));
+    assert_eq!(usage.output_tokens, Some(124));
+}
+
+#[tokio::test]
+async fn stream_usage_repeated_snapshots_are_counted_once() {
+    let usage = parse_usage(&[
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":30}}}"#,
+        r#"data: {"type":"message_delta","usage":{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":30,"output_tokens":2}}"#,
+        r#"data: {"type":"message_delta","usage":{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":30,"output_tokens":4}}"#,
+        r#"data: {"type":"message_stop"}"#,
+    ])
+    .await;
+    assert_eq!(usage.input_tokens, Some(60));
+    assert_eq!(usage.cached_input_tokens, Some(20));
+    assert_eq!(usage.output_tokens, Some(4));
+}
+
+#[tokio::test]
+async fn stream_usage_merges_partial_corrections_without_erasing_prior_counts() {
+    let usage = parse_usage(&[
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":15,"cache_read_input_tokens":20}}}"#,
+        r#"data: {"type":"message_delta","usage":{"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":30,"output_tokens":2}}"#,
+        r#"data: {"type":"message_delta","usage":{"input_tokens":0,"cache_creation_input_tokens":null,"output_tokens":4}}"#,
+        r#"data: {"type":"message_stop"}"#,
+    ])
+    .await;
+    assert_eq!(usage.input_tokens, Some(60));
+    assert_eq!(usage.cached_input_tokens, Some(20));
+    assert_eq!(usage.output_tokens, Some(4));
+}
+
+#[tokio::test]
+async fn stream_usage_preserves_explicit_cache_miss_and_counts_writes() {
+    let usage = parse_usage(&[
+        r#"data: {"type":"message_start","message":{}}"#,
+        r#"data: {"type":"message_delta","usage":{"input_tokens":1020,"cache_read_input_tokens":0,"cache_creation_input_tokens":7134,"output_tokens":13}}"#,
+        r#"data: {"type":"message_stop"}"#,
+    ])
+    .await;
+    assert_eq!(usage.input_tokens, Some(8154));
+    assert_eq!(usage.cached_input_tokens, Some(0));
+    assert_eq!(usage.output_tokens, Some(13));
+}
+
+#[tokio::test]
+async fn stream_usage_keeps_valid_counts_when_a_sibling_field_is_invalid() {
+    let usage = parse_usage(&[
+        r#"data: {"type":"message_delta","usage":{"input_tokens":-1,"cache_read_input_tokens":40,"output_tokens":7}}"#,
+        r#"data: {"type":"message_delta","usage":{"cache_read_input_tokens":"unknown","cache_creation_input_tokens":5}}"#,
+        r#"data: {"type":"message_stop"}"#,
+    ])
+    .await;
+    assert_eq!(usage.input_tokens, Some(45));
+    assert_eq!(usage.cached_input_tokens, Some(40));
+    assert_eq!(usage.output_tokens, Some(7));
+}
+
+#[tokio::test]
+async fn stream_usage_saturates_when_late_cache_counts_overflow_the_total() {
+    let usage = parse_usage(&[
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":18446744073709551614}}}"#,
+        r#"data: {"type":"message_delta","usage":{"cache_read_input_tokens":3,"cache_creation_input_tokens":5}}"#,
+        r#"data: {"type":"message_stop"}"#,
+    ])
+    .await;
+    assert_eq!(usage.input_tokens, Some(u64::MAX));
+    assert_eq!(usage.cached_input_tokens, Some(3));
+    assert_eq!(usage.output_tokens, None);
+}
+
+#[tokio::test]
+async fn stream_usage_accepts_compact_sse_without_cache_fields() {
+    let usage = parse_usage(&[
+        r#"data:{"type":"message_start","message":{"usage":{"input_tokens":17}}}"#,
+        r#"data:{"type":"message_delta","usage":{"output_tokens":4}}"#,
+        r#"data:{"type":"message_stop"}"#,
+    ])
+    .await;
+    assert_eq!(usage.input_tokens, Some(17));
+    assert_eq!(usage.cached_input_tokens, None);
+    assert_eq!(usage.output_tokens, Some(4));
+}
+
 #[tokio::test]
 async fn message_stop_waits_for_body_eof_before_final() {
     let (mut body, reader) = tokio::io::duplex(4096);
