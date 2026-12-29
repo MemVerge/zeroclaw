@@ -518,7 +518,7 @@ struct NativeChatResponse {
     usage: Option<AnthropicUsage>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct AnthropicUsage {
     /// Tokens *after* the last cache breakpoint — NOT the total prompt.
     /// Per Anthropic prompt-caching docs:
@@ -534,6 +534,41 @@ struct AnthropicUsage {
     /// Disjoint from `cache_read_input_tokens` and `input_tokens`.
     #[serde(default)]
     cache_creation_input_tokens: Option<u64>,
+}
+
+impl AnthropicUsage {
+    // Some Messages backends report prompt counts only on message_delta.
+    // Each field is cumulative. A missing field or a zero placeholder in a
+    // partial update must not erase a known count (Envoy AI Gateway #2290).
+    fn merge_stream_inputs(&mut self, usage: &serde_json::Value) {
+        for (key, count) in [
+            ("input_tokens", &mut self.input_tokens),
+            ("cache_read_input_tokens", &mut self.cache_read_input_tokens),
+            (
+                "cache_creation_input_tokens",
+                &mut self.cache_creation_input_tokens,
+            ),
+        ] {
+            if let Some(value) = usage.get(key).and_then(serde_json::Value::as_u64)
+                && (value > 0 || count.is_none())
+            {
+                *count = Some(value);
+            }
+        }
+    }
+
+    fn has_input(&self) -> bool {
+        self.input_tokens.is_some()
+            || self.cache_read_input_tokens.is_some()
+            || self.cache_creation_input_tokens.is_some()
+    }
+
+    fn total_input_tokens(&self) -> u64 {
+        self.input_tokens
+            .unwrap_or(0)
+            .saturating_add(self.cache_read_input_tokens.unwrap_or(0))
+            .saturating_add(self.cache_creation_input_tokens.unwrap_or(0))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1607,21 +1642,10 @@ impl AnthropicModelProvider {
         let mut replay_blocks = Vec::new();
         let mut tool_calls = Vec::new();
 
-        let usage = response.usage.map(|u| {
-            let uncached = u.input_tokens.unwrap_or(0);
-            let cache_read = u.cache_read_input_tokens.unwrap_or(0);
-            let cache_create = u.cache_creation_input_tokens.unwrap_or(0);
-            let total = uncached
-                .saturating_add(cache_read)
-                .saturating_add(cache_create);
-            let any_reported = u.input_tokens.is_some()
-                || u.cache_read_input_tokens.is_some()
-                || u.cache_creation_input_tokens.is_some();
-            TokenUsage {
-                input_tokens: if any_reported { Some(total) } else { None },
-                output_tokens: u.output_tokens,
-                cached_input_tokens: u.cache_read_input_tokens,
-            }
+        let usage = response.usage.map(|u| TokenUsage {
+            input_tokens: u.has_input().then(|| u.total_input_tokens()),
+            output_tokens: u.output_tokens,
+            cached_input_tokens: u.cache_read_input_tokens,
         });
 
         for (index, block) in response.content.into_iter().enumerate() {
@@ -1838,10 +1862,7 @@ impl AnthropicModelProvider {
         let mut replay_blocks = Vec::new();
         let mut saw_replay_reasoning = false;
 
-        let mut input_tokens: Option<u64> = None;
-        let mut output_tokens: Option<u64> = None;
-        let mut cached_input_tokens: Option<u64> = None;
-        let mut cache_creation_input_tokens: Option<u64> = None;
+        let mut usage = AnthropicUsage::default();
 
         // `message_delta` supplies the reason; `message_stop` completes the
         // protocol message. Final must additionally wait for the HTTP body EOF.
@@ -1893,11 +1914,9 @@ impl AnthropicModelProvider {
             if completed_stop.is_some() {
                 continue;
             }
-            let line = line.trim().to_string();
-            if !line.starts_with("data: ") {
+            let Some(json_str) = line.trim().strip_prefix("data:") else {
                 continue;
-            }
-            let json_str = &line["data: ".len()..];
+            };
 
             let event: serde_json::Value = match serde_json::from_str(json_str) {
                 Ok(v) => v,
@@ -1916,26 +1935,18 @@ impl AnthropicModelProvider {
                         .and_then(|m| m.get("model"))
                         .and_then(|m| m.as_str())
                         .unwrap_or("unknown");
-                    let usage = event.get("message").and_then(|m| m.get("usage"));
-                    let observed_input = usage
-                        .and_then(|u| u.get("input_tokens"))
-                        .and_then(|t| t.as_u64());
-                    let observed_cached = usage
-                        .and_then(|u| u.get("cache_read_input_tokens"))
-                        .and_then(|t| t.as_u64());
-                    let observed_cache_create = usage
-                        .and_then(|u| u.get("cache_creation_input_tokens"))
-                        .and_then(|t| t.as_u64());
-                    if let Some(v) = observed_input {
-                        input_tokens = Some(v);
-                    }
-                    if let Some(v) = observed_cached {
-                        cached_input_tokens = Some(v);
-                    }
-                    if let Some(v) = observed_cache_create {
-                        cache_creation_input_tokens = Some(v);
-                    }
-                    ::zeroclaw_log::record!(DEBUG, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_attrs(::serde_json::json!({"model": model, "input_tokens": observed_input, "cached_input_tokens": observed_cached, "cache_creation_input_tokens": observed_cache_create})), "stream: message_start");
+                    usage.merge_stream_inputs(&event["message"]["usage"]);
+                    ::zeroclaw_log::record!(
+                        DEBUG,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                            .with_attrs(::serde_json::json!({
+                                "model": model,
+                                "input_tokens": usage.input_tokens,
+                                "cached_input_tokens": usage.cache_read_input_tokens,
+                                "cache_creation_input_tokens": usage.cache_creation_input_tokens,
+                            })),
+                        "stream: message_start"
+                    );
                 }
                 "content_block_start" => {
                     if let Some(block) = event.get("content_block") {
@@ -2138,15 +2149,13 @@ impl AnthropicModelProvider {
                     if stop_reason != "none" {
                         pending_stop = Some(StopReason::from_provider_token(stop_reason));
                     }
-                    // Anthropic's running-total: each `message_delta`
-                    // supersedes the previous one, so we always overwrite.
-                    let observed_output = event
-                        .get("usage")
-                        .and_then(|u| u.get("output_tokens"))
-                        .and_then(|t| t.as_u64());
-                    if let Some(v) = observed_output {
-                        output_tokens = Some(v);
-                    }
+                    let delta = &event["usage"];
+                    usage.merge_stream_inputs(delta);
+                    // Output is the latest reported running total, including zero.
+                    let observed_output = delta
+                        .get("output_tokens")
+                        .and_then(serde_json::Value::as_u64);
+                    usage.output_tokens = observed_output.or(usage.output_tokens);
                     if StopReason::from_provider_token(stop_reason) == StopReason::OutputTruncated {
                         ::zeroclaw_log::record!(
                             WARN,
@@ -2168,24 +2177,12 @@ impl AnthropicModelProvider {
                         ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note),
                         "stream: message_stop"
                     );
-                    if input_tokens.is_some()
-                        || output_tokens.is_some()
-                        || cached_input_tokens.is_some()
-                        || cache_creation_input_tokens.is_some()
-                    {
-                        let uncached = input_tokens.unwrap_or(0);
-                        let cache_read = cached_input_tokens.unwrap_or(0);
-                        let cache_create = cache_creation_input_tokens.unwrap_or(0);
-                        let normalized_input = Some(
-                            uncached
-                                .saturating_add(cache_read)
-                                .saturating_add(cache_create),
-                        );
+                    if usage.has_input() || usage.output_tokens.is_some() {
                         let _ = tx
                             .send(Ok(StreamEvent::Usage(TokenUsage {
-                                input_tokens: normalized_input,
-                                output_tokens,
-                                cached_input_tokens,
+                                input_tokens: Some(usage.total_input_tokens()),
+                                output_tokens: usage.output_tokens,
+                                cached_input_tokens: usage.cache_read_input_tokens,
                             })))
                             .await;
                     }
