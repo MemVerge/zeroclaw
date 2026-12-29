@@ -428,8 +428,10 @@ pub enum StreamError {
     #[error("ModelProvider error: {0}")]
     ModelProvider(String),
 
-    /// Local input admission failed before dispatch. Removing tool schemas
-    /// may permit a final summary, but must not trigger a transport retry.
+    /// The host rejected this input before dispatch. Older turns may remain.
+    /// This skips transport retries and ordinary history recovery. Only a
+    /// protected, tool-enabled request at the graceful iteration cap may
+    /// proceed to one tools-free summary, subject to host admission again.
     #[error("ModelProvider error: {0}")]
     InputCapacity(String),
 

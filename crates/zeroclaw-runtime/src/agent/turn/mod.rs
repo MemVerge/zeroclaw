@@ -306,10 +306,13 @@ impl<'a> TurnState<'a> {
 }
 
 impl ToolLoop<'_> {
-    /// Run the shared loop with one protected request. `start` is the zero-based
-    /// index of its first user row in the input history, before preprocessing.
-    /// Later user-role feedback does not start another turn. A normal overflow
-    /// that cannot shrink returns [`history_trim::ActiveTurnOverflow`] in the error chain.
+    /// The host must set `start` to the zero-based index of the current request's
+    /// first user row in the original history, before preprocessing. The SDK checks
+    /// the role but cannot distinguish the question from later user-role
+    /// feedback. Passing that feedback's index leaves earlier work unprotected.
+    ///
+    /// A normal overflow that cannot shrink returns
+    /// [`history_trim::ActiveTurnOverflow`] in the error chain.
     ///
     /// Successful cuts emit `HistoryTrimmed` with their reason. `dropped_messages`
     /// counts removed working rows (including any old notice) before adding a new
