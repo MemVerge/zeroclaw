@@ -428,6 +428,13 @@ pub enum StreamError {
     #[error("ModelProvider error: {0}")]
     ModelProvider(String),
 
+    /// The host rejected this input before dispatch. Older turns may remain.
+    /// This skips transport retries and ordinary history recovery. Only a
+    /// protected, tool-enabled request at the graceful iteration cap may
+    /// proceed to one tools-free summary, subject to host admission again.
+    #[error("ModelProvider error: {0}")]
+    InputCapacity(String),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }

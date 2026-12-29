@@ -143,7 +143,15 @@ pub(crate) async fn consume_provider_streaming_response(
                     }
                     .into());
                 }
-                return Err(anyhow::Error::msg(message));
+                if matches!(
+                    err,
+                    zeroclaw_api::model_provider::StreamError::InputCapacity(_)
+                ) {
+                    return Err(err.into());
+                }
+                // Keep the provider error for host classification while preserving
+                // the existing display text for unprotected callers.
+                return Err(anyhow::Error::new(err).context(message));
             }
         };
         match event {

@@ -1,6 +1,10 @@
 //! Whole-turn history trimming. One rule: keep the most recent whole turns
 //! that fit the token budget, drop the rest, never cut a turn in half.
 
+mod active_turn;
+pub(crate) use active_turn::ActiveTurn;
+pub use active_turn::ActiveTurnOverflow;
+
 use crate::agent::history::estimate_history_tokens;
 use zeroclaw_api::model_provider::ConversationMessage;
 use zeroclaw_providers::ChatMessage;
@@ -128,82 +132,103 @@ fn is_system(msg: &ChatMessage) -> bool {
 /// keeping leading system messages and at least the most recent whole turn.
 /// When `budget_tokens` is zero the history is returned untouched.
 pub fn trim_to_recent_turns(history: Vec<ChatMessage>, budget_tokens: usize) -> TrimResult {
-    let total_turns = count_turns(&history);
     let tokens_before = estimate_history_tokens(&history);
-    if budget_tokens == 0 || tokens_before <= budget_tokens {
-        return TrimResult {
-            history,
-            dropped_messages: 0,
-            dropped_turns: 0,
-            kept_turns: total_turns,
-            tokens_before,
-            tokens_after: tokens_before,
-            trimmed: false,
-        };
+    if let Some(result) = trim_candidate(&history, budget_tokens, tokens_before, None, None) {
+        return result;
     }
+    TrimResult {
+        kept_turns: count_turns(&history),
+        history,
+        dropped_messages: 0,
+        dropped_turns: 0,
+        tokens_before,
+        tokens_after: tokens_before,
+        trimmed: false,
+    }
+}
 
-    let leading_system = history.iter().take_while(|m| is_system(m)).count();
-    let system: Vec<ChatMessage> = history[..leading_system].to_vec();
-    let body = &history[leading_system..];
+/// Only retry an overflow if the complete proposed history costs less. The
+/// user-role breadcrumb itself can be the only turn the trimmer dropped.
+pub(crate) fn trim_for_overflow(
+    history: &[ChatMessage],
+    budget_tokens: usize,
+    protected: Option<usize>,
+) -> Result<TrimResult, ActiveTurnOverflow> {
+    let tokens_before = estimate_history_tokens(history);
+    if budget_tokens == 0 || tokens_before <= budget_tokens {
+        return Err(ActiveTurnOverflow::NoEarlierTurn);
+    }
+    // Leading orphan rows are omitted from provider requests during preparation.
+    // Dropping those rows alone cannot justify another protected dispatch.
+    let visible = protected.map_or(tokens_before, |start| {
+        let leading = history.iter().take_while(|row| is_system(row)).count();
+        let hidden = history[leading..start]
+            .iter()
+            .take_while(|row| !row.is_user())
+            .count();
+        tokens_before - estimate_history_tokens(&history[leading..leading + hidden])
+    });
+    // Select a cut using the same notice and visible cost as the eventual retry.
+    let target = budget_tokens.min(visible.saturating_sub(1));
+    let result = trim_candidate(
+        history,
+        target,
+        tokens_before,
+        protected,
+        Some(breadcrumb()),
+    )
+    .ok_or(ActiveTurnOverflow::NoEarlierTurn)?;
+    (result.tokens_after < visible)
+        .then_some(result)
+        .ok_or(ActiveTurnOverflow::NoProgress)
+}
 
-    let boundaries: Vec<usize> = body
+fn trim_candidate(
+    history: &[ChatMessage],
+    budget: usize,
+    tokens_before: usize,
+    protected: Option<usize>,
+    notice: Option<ChatMessage>,
+) -> Option<TrimResult> {
+    if budget == 0 || tokens_before <= budget {
+        return None;
+    }
+    let leading = history.iter().take_while(|row| is_system(row)).count();
+    let limit = protected.unwrap_or(history.len());
+    let boundaries: Vec<_> = history[..limit]
         .iter()
         .enumerate()
-        .filter(|(_, m)| is_turn_boundary(m))
-        .map(|(i, _)| i)
+        .filter_map(|(index, row)| is_turn_boundary(row).then_some(index))
+        .chain(protected)
         .collect();
 
-    if boundaries.len() <= 1 {
-        return TrimResult {
-            history,
-            dropped_messages: 0,
-            dropped_turns: 0,
-            kept_turns: total_turns,
-            tokens_before,
-            tokens_after: tokens_before,
-            trimmed: false,
-        };
-    }
-
-    let mut start = 0usize;
-    for &b in boundaries.iter().take(boundaries.len() - 1) {
-        let candidate_start = next_boundary_after(&boundaries, b);
-        let mut probe = system.clone();
-        probe.extend_from_slice(&body[candidate_start..]);
-        start = candidate_start;
-        if estimate_history_tokens(&probe) <= budget_tokens {
-            break;
+    // Price each discarded row once. No probe needs to clone a large live turn.
+    let mut from = leading;
+    let mut remaining = tokens_before;
+    let notice_cost = estimate_history_tokens(notice.as_slice());
+    for (dropped_turns, &start) in boundaries.iter().enumerate().skip(1) {
+        remaining -= estimate_history_tokens(&history[from..start]);
+        from = start;
+        let insert = notice
+            .as_ref()
+            .filter(|row| !same_notice(&history[start], row));
+        let cost = remaining + if insert.is_some() { notice_cost } else { 0 };
+        if cost <= budget || dropped_turns + 1 == boundaries.len() {
+            let mut kept = history[..leading].to_vec();
+            kept.extend(insert.cloned());
+            kept.extend_from_slice(&history[start..]);
+            return Some(TrimResult {
+                history: kept,
+                dropped_messages: start - leading,
+                dropped_turns,
+                kept_turns: boundaries.len() - dropped_turns,
+                tokens_before,
+                tokens_after: cost,
+                trimmed: true,
+            });
         }
     }
-
-    if start == 0 {
-        return TrimResult {
-            history,
-            dropped_messages: 0,
-            dropped_turns: 0,
-            kept_turns: total_turns,
-            tokens_before,
-            tokens_after: tokens_before,
-            trimmed: false,
-        };
-    }
-
-    let dropped_messages = start;
-    let dropped_turns = boundaries.iter().filter(|&&b| b < start).count();
-    let mut kept = system;
-    kept.extend_from_slice(&body[start..]);
-    let kept_turns = total_turns - dropped_turns;
-    let tokens_after = estimate_history_tokens(&kept);
-
-    TrimResult {
-        history: kept,
-        dropped_messages,
-        dropped_turns,
-        kept_turns,
-        tokens_before,
-        tokens_after,
-        trimmed: true,
-    }
+    None
 }
 
 pub fn trim_to_reported_budget(
@@ -224,8 +249,7 @@ pub fn trim_to_reported_budget(
             trimmed: false,
         };
     }
-    let scaled =
-        (budget_tokens as u128 * estimated as u128 / reported_input_tokens as u128).max(1) as usize;
+    let scaled = reported_budget(budget_tokens, estimated, reported_input_tokens);
     let result = trim_to_recent_turns(history, scaled);
     let ratio = reported_input_tokens as f64 / estimated as f64;
     TrimResult {
@@ -235,12 +259,8 @@ pub fn trim_to_reported_budget(
     }
 }
 
-fn next_boundary_after(boundaries: &[usize], current: usize) -> usize {
-    boundaries
-        .iter()
-        .copied()
-        .find(|&b| b > current)
-        .unwrap_or(current)
+pub(crate) fn reported_budget(budget: usize, estimated: usize, reported: usize) -> usize {
+    (budget as u128 * estimated as u128 / reported as u128).max(1) as usize
 }
 
 fn count_turns(history: &[ChatMessage]) -> usize {
@@ -253,6 +273,10 @@ pub fn breadcrumb() -> ChatMessage {
     ChatMessage::user(crate::i18n::get_required_cli_string("history-trim-breadcrumb").as_str())
 }
 
+fn same_notice(row: &ChatMessage, notice: &ChatMessage) -> bool {
+    row.role == notice.role && row.content == notice.content
+}
+
 /// Insert the trim breadcrumb after the leading system messages, unless one is
 /// already sitting there.
 pub fn insert_breadcrumb_deduped(history: &mut Vec<ChatMessage>) {
@@ -260,7 +284,7 @@ pub fn insert_breadcrumb_deduped(history: &mut Vec<ChatMessage>) {
     let crumb = breadcrumb();
     let already_present = history
         .get(system_count)
-        .is_some_and(|m| m.role == crumb.role && m.content == crumb.content);
+        .is_some_and(|m| same_notice(m, &crumb));
     if already_present {
         return;
     }
@@ -312,6 +336,43 @@ mod tests {
         assert!(trimmed.history[1].content_sources.is_empty());
         assert_eq!(trimmed.history[2].content_sources, [source(2, 3)]);
         assert_eq!(trimmed.history[3].content_sources, [source(3, 3)]);
+    }
+
+    #[test]
+    fn protected_opening_at_budget_keeps_all_earlier_turns() {
+        let history = [user(&"earlier".repeat(100)), user("current")];
+        let budget = estimate_history_tokens(&history);
+        assert!(trim_for_overflow(&history, budget, Some(1)).is_err());
+    }
+
+    #[test]
+    fn overflow_prices_the_notice_before_selecting_an_earlier_turn() {
+        let history = [
+            breadcrumb(),
+            user("older question"),
+            asst("ok"),
+            user("current"),
+        ];
+        let budget = estimate_history_tokens(&history[1..]);
+        for protected in [None, Some(3)] {
+            let cut = trim_for_overflow(&history, budget, protected).unwrap();
+            assert_eq!(cut.dropped_messages, 3);
+            assert_eq!(cut.kept_turns, 1);
+            assert_eq!(cut.history.len(), 2);
+            assert_eq!(cut.history[0].content, breadcrumb().content);
+            assert_eq!(cut.history[1].content, "current");
+            assert_eq!(cut.tokens_after, estimate_history_tokens(&cut.history));
+        }
+    }
+
+    #[test]
+    fn overflow_rejects_a_different_history_with_the_same_cost() {
+        let old = ChatMessage::user("a".repeat(breadcrumb().content.len()));
+        let history = vec![old, ChatMessage::user("current")];
+        assert!(matches!(
+            trim_for_overflow(&history, 1, None),
+            Err(ActiveTurnOverflow::NoProgress)
+        ));
     }
 
     fn sys(c: &str) -> ChatMessage {

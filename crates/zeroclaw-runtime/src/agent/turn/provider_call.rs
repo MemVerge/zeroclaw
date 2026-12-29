@@ -16,6 +16,13 @@ use std::time::{Duration, Instant};
 use zeroclaw_api::StopReason;
 use zeroclaw_providers::{ChatMessage, ChatRequest, ChatResponse, ModelProvider, ProviderDispatch};
 
+pub(super) fn is_input_capacity(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref::<zeroclaw_api::model_provider::StreamError>(),
+        Some(zeroclaw_api::model_provider::StreamError::InputCapacity(_))
+    )
+}
+
 pub(crate) struct ProviderCallOutcome {
     pub(crate) chat_result: Result<ChatResponse>,
     pub(crate) stop_reason: StopReason,
@@ -194,6 +201,7 @@ pub(crate) async fn call_provider(
             }
             Err(stream_err)
                 if is_tool_loop_cancelled(&stream_err)
+                    || is_input_capacity(&stream_err)
                     || stream_err
                         .downcast_ref::<StreamInterruptedAfterOutput>()
                         .is_some() =>
@@ -326,6 +334,7 @@ mod stream_failure_tests {
     #[derive(Clone, Copy)]
     enum StreamScenario {
         CompleteContentFiltered,
+        InputCapacity,
         FailBeforeOutput,
         FailAfterReasoning,
         WaitForCancellation,
@@ -381,6 +390,9 @@ mod stream_failure_tests {
                         stop: StopReason::ContentFiltered,
                     })]))
                 }
+                StreamScenario::InputCapacity => Box::pin(futures_util::stream::iter(vec![Err(
+                    StreamError::InputCapacity("over budget".to_string()),
+                )])),
                 StreamScenario::FailBeforeOutput => {
                     Box::pin(futures_util::stream::iter(vec![Err(
                         StreamError::ModelProvider("stream failed".to_string()),
@@ -528,6 +540,28 @@ mod stream_failure_tests {
     }
 
     #[tokio::test]
+    async fn local_capacity_survives_stream_consumption_without_a_fallback_request() {
+        let provider = ScriptedStreamProvider {
+            chat_calls: AtomicUsize::new(0),
+            stream_scenario: StreamScenario::InputCapacity,
+        };
+        let outcome = call_provider(
+            &test_ctx(&NoopObserver, &PacingConfig::default()),
+            &provider,
+            "test-model",
+            &[ChatMessage::user("hello")],
+            None,
+            true,
+            StreamFailureBehavior::FallbackToNonStreaming,
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(super::is_input_capacity(&outcome.chat_result.unwrap_err()));
+        assert_eq!(provider.chat_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn return_error_behavior_does_not_issue_non_streaming_request() {
         let provider = ScriptedStreamProvider {
             chat_calls: AtomicUsize::new(0),
@@ -554,7 +588,14 @@ mod stream_failure_tests {
         let error = outcome
             .chat_result
             .expect_err("stream error should be returned without fallback");
-        assert!(error.to_string().contains("stream failed"));
+        assert_eq!(
+            error.to_string(),
+            "model_provider stream error: ModelProvider error: stream failed"
+        );
+        assert!(matches!(
+            error.downcast_ref::<StreamError>(),
+            Some(StreamError::ModelProvider(message)) if message == "stream failed"
+        ));
         assert_eq!(provider.chat_calls.load(Ordering::SeqCst), 0);
     }
 

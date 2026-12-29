@@ -1195,7 +1195,7 @@ fn is_broadly_retryable_stream_error(error: &StreamError) -> bool {
         StreamError::Http(message) | StreamError::ModelProvider(message) => {
             !is_non_retryable(&anyhow::Error::msg(message.clone()))
         }
-        StreamError::Json(_) | StreamError::InvalidSse(_) => false,
+        StreamError::Json(_) | StreamError::InvalidSse(_) | StreamError::InputCapacity(_) => false,
     }
 }
 
@@ -1205,7 +1205,7 @@ fn is_connection_retryable_stream_error(error: &StreamError) -> bool {
         StreamError::Http(message) | StreamError::ModelProvider(message) => {
             is_retryable_transport_message(message)
         }
-        StreamError::Json(_) | StreamError::InvalidSse(_) => false,
+        StreamError::Json(_) | StreamError::InvalidSse(_) | StreamError::InputCapacity(_) => false,
     }
 }
 
@@ -1326,7 +1326,10 @@ fn is_context_window_stream_error(error: &StreamError) -> bool {
         StreamError::Http(message) | StreamError::ModelProvider(message) => {
             is_context_window_exceeded(&anyhow::Error::msg(message.clone()))
         }
-        StreamError::Io(_) | StreamError::Json(_) | StreamError::InvalidSse(_) => false,
+        StreamError::Io(_)
+        | StreamError::Json(_)
+        | StreamError::InvalidSse(_)
+        | StreamError::InputCapacity(_) => false,
     }
 }
 
@@ -5980,6 +5983,16 @@ mod tests {
                 StructuredStreamRetryPolicy::ConnectionErrorsAndRetryableStatuses,
             ));
         }
+    }
+
+    #[test]
+    fn local_capacity_is_neither_a_transport_retry_nor_a_provider_rejection() {
+        let error = StreamError::InputCapacity("maximum context length exceeded".into());
+        assert!(!StructuredStreamRetryPolicy::BroadTransient.should_retry(&error));
+        assert!(
+            !StructuredStreamRetryPolicy::ConnectionErrorsAndRetryableStatuses.should_retry(&error)
+        );
+        assert!(!super::is_context_window_stream_error(&error));
     }
 
     #[test]

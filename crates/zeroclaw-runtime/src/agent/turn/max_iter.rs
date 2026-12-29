@@ -212,8 +212,18 @@ enum SummaryCall {
 }
 
 async fn await_finalizer_response(input: &GracefulFinishInput<'_>) -> SummaryCall {
+    // Match normal dispatch without removing hidden rows from replay or
+    // copying a potentially large, already well-ordered history.
+    let mut messages = std::borrow::Cow::Borrowed(input.history.as_slice());
+    if messages
+        .iter()
+        .find(|row| !row.is_system())
+        .is_some_and(|row| !row.is_user())
+    {
+        ChatMessage::sanitize_leading_turn_order(messages.to_mut());
+    }
     let summary_request = zeroclaw_providers::ChatRequest {
-        messages: input.history,
+        messages: &messages,
         tools: None,
         thinking: zeroclaw_api::NATIVE_THINKING_OVERRIDE
             .try_with(Clone::clone)
@@ -280,7 +290,7 @@ where
 }
 
 fn is_budget_exceeded(error: &anyhow::Error) -> bool {
-    error.to_string().contains("Budget exceeded:")
+    super::provider_call::is_input_capacity(error) || error.to_string().contains("Budget exceeded:")
 }
 
 fn fail_finalizer_provider_error(
@@ -951,7 +961,8 @@ mod graceful_summary_metering_tests {
 #[cfg(test)]
 mod graceful_stop_loop_tests {
     use crate::agent::turn::{
-        LoopKnobs, ResolvedAgentExecution, ResolvedModelAccess, ToolLoop, run_tool_call_loop,
+        LoopKnobs, MaxIterationBehavior, ResolvedAgentExecution, ResolvedModelAccess, ToolLoop,
+        run_tool_call_loop,
     };
     use crate::observability::NoopObserver;
     use crate::tools::{Tool, ToolResult};
@@ -963,7 +974,9 @@ mod graceful_stop_loop_tests {
     use zeroclaw_api::agent::TurnEvent;
     use zeroclaw_api::attribution::{Attributable, ModelProviderKind, ProviderKind, Role};
     use zeroclaw_api::ingress::IngressContext;
-    use zeroclaw_api::model_provider::{ChatRequest, ChatResponse, ProviderCapabilities, ToolCall};
+    use zeroclaw_api::model_provider::{
+        ChatRequest, ChatResponse, ProviderCapabilities, StreamError, ToolCall,
+    };
     use zeroclaw_api::{GracefulStopReason, GracefulStopSignal};
     use zeroclaw_providers::{ChatMessage, ModelProvider};
 
@@ -1206,8 +1219,11 @@ mod graceful_stop_loop_tests {
         assert_eq!(emitted, FINALIZER_TEXT);
     }
 
+    #[derive(Default)]
     struct NativeCapProvider {
         document: String,
+        reject_on_call: Option<usize>,
+        tool_counts: Mutex<Vec<Option<usize>>>,
     }
 
     #[async_trait]
@@ -1235,6 +1251,17 @@ mod graceful_stop_loop_tests {
             _model: &str,
             _temperature: Option<f64>,
         ) -> anyhow::Result<ChatResponse> {
+            assert!(
+                !request
+                    .messages
+                    .iter()
+                    .any(|row| row.content == "hidden orphan")
+            );
+            let mut counts = self.tool_counts.lock().unwrap();
+            counts.push(request.tools.map(<[_]>::len));
+            if self.reject_on_call == Some(counts.len()) {
+                return Err(StreamError::InputCapacity("local limit".into()).into());
+            }
             if request.tools.is_none() {
                 return Ok(ChatResponse {
                     text: Some(self.document.clone()),
@@ -1242,6 +1269,9 @@ mod graceful_stop_loop_tests {
                     usage: None,
                     reasoning_content: None,
                 });
+            }
+            if request.messages.iter().any(|row| row.role == "tool") {
+                anyhow::bail!("maximum context length exceeded");
             }
             Ok(ChatResponse {
                 text: None,
@@ -1266,6 +1296,7 @@ mod graceful_stop_loop_tests {
         let document = format!("{}]STRUCTURED-END", "测".repeat(32_000));
         let provider = NativeCapProvider {
             document: document.clone(),
+            ..Default::default()
         };
         let signal = Arc::new(GracefulStopSignal::new());
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1275,9 +1306,20 @@ mod graceful_stop_loop_tests {
         })];
         let mut history = vec![ChatMessage::user("write the document")];
         let (event_tx, mut event_rx) = mpsc::channel(8);
-        let result = run_native_cap(&provider, &tools_registry, &mut history, &signal, event_tx)
-            .await
-            .expect("native cap returns the model document");
+        let result = run_native_cap(
+            &provider,
+            &tools_registry,
+            &mut history,
+            &signal,
+            event_tx,
+            CapSettings {
+                iterations: 1,
+                protected: None,
+                ..PROTECTED_CAP
+            },
+        )
+        .await
+        .expect("native cap returns the model document");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(signal.requested(), Some(GracefulStopReason::MaxIterations));
         assert_eq!(signal.wrap_up_instruction(), None);
@@ -1291,26 +1333,158 @@ mod graceful_stop_loop_tests {
         assert_eq!(emitted, document);
     }
 
+    #[tokio::test]
+    async fn protected_turn_at_cap_finalizes_without_repeating_a_completed_tool() {
+        let provider = NativeCapProvider {
+            document: FINALIZER_TEXT.into(),
+            ..Default::default()
+        };
+        let signal = Arc::new(GracefulStopSignal::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(CountingTool {
+            name: "lookup",
+            calls: Arc::clone(&calls),
+        })];
+        let mut history = vec![
+            ChatMessage::system("system"),
+            ChatMessage::assistant("hidden orphan"),
+            ChatMessage::user("question"),
+            ChatMessage::user("feedback"),
+        ];
+        let (tx, _rx) = mpsc::channel(16);
+        let result = run_native_cap(&provider, &tools, &mut history, &signal, tx, PROTECTED_CAP)
+            .await
+            .unwrap();
+
+        assert_eq!(result, FINALIZER_TEXT);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(history[1].content, "hidden orphan");
+        assert_eq!(history[2].content, "question");
+        assert!(
+            history
+                .iter()
+                .any(|row| row.role == "tool" && row.content.contains("lookup-out"))
+        );
+    }
+
+    struct CapSettings {
+        protected: Option<usize>,
+        iterations: usize,
+        behavior: MaxIterationBehavior,
+    }
+
+    const PROTECTED_CAP: CapSettings = CapSettings {
+        protected: Some(2),
+        iterations: 2,
+        behavior: MaxIterationBehavior::GracefulSummary,
+    };
+
+    async fn run_input_capacity(
+        settings: CapSettings,
+        tools: &[Box<dyn Tool>],
+    ) -> (anyhow::Result<String>, Vec<Option<usize>>) {
+        let provider = NativeCapProvider {
+            document: FINALIZER_TEXT.into(),
+            reject_on_call: Some(if tools.is_empty() { 1 } else { 2 }),
+            ..Default::default()
+        };
+        let mut history = vec![
+            ChatMessage::user("earlier"),
+            ChatMessage::assistant("old answer ".repeat(100)),
+            ChatMessage::user("question"),
+        ];
+        let signal = Arc::new(GracefulStopSignal::new());
+        let (tx, _rx) = mpsc::channel(16);
+        let result = run_native_cap(&provider, tools, &mut history, &signal, tx, settings).await;
+        assert_eq!(
+            history[0].content, "earlier",
+            "local rejection must not trim"
+        );
+        (result, provider.tool_counts.into_inner().unwrap())
+    }
+
+    fn assert_capacity_error(result: anyhow::Result<String>) {
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<StreamError>(),
+            Some(StreamError::InputCapacity(message)) if message == "local limit"
+        ));
+        assert_eq!(error.chain().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn input_capacity_returns_unchanged_outside_the_protected_graceful_cap() {
+        for settings in [
+            CapSettings {
+                iterations: 3,
+                ..PROTECTED_CAP
+            },
+            CapSettings {
+                protected: None,
+                ..PROTECTED_CAP
+            },
+            CapSettings {
+                behavior: MaxIterationBehavior::ErrorAtCap,
+                ..PROTECTED_CAP
+            },
+        ] {
+            let tools: Vec<Box<dyn Tool>> = vec![Box::new(CountingTool {
+                name: "lookup",
+                calls: Arc::default(),
+            })];
+            let (result, requests) = run_input_capacity(settings, &tools).await;
+            assert_capacity_error(result);
+            assert_eq!(requests, [Some(1), Some(1)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn tools_free_input_capacity_does_not_request_another_summary() {
+        let settings = CapSettings {
+            iterations: 1,
+            ..PROTECTED_CAP
+        };
+        let (result, requests) = run_input_capacity(settings, &[]).await;
+        assert_capacity_error(result);
+        assert_eq!(requests, [None]);
+    }
+
+    #[tokio::test]
+    async fn input_capacity_at_the_protected_cap_allows_one_tools_free_summary() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let tools: Vec<Box<dyn Tool>> = vec![Box::new(CountingTool {
+            name: "lookup",
+            calls: Arc::clone(&calls),
+        })];
+        let (result, requests) = run_input_capacity(PROTECTED_CAP, &tools).await;
+        assert_eq!(result.unwrap(), FINALIZER_TEXT);
+        assert_eq!(requests, [Some(1), Some(1), None]);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     async fn run_native_cap(
         provider: &NativeCapProvider,
         tools_registry: &[Box<dyn Tool>],
         history: &mut Vec<ChatMessage>,
         signal: &Arc<GracefulStopSignal>,
         event_tx: mpsc::Sender<TurnEvent>,
+        settings: CapSettings,
     ) -> anyhow::Result<String> {
         let observer = NoopObserver;
         let multimodal = zeroclaw_config::schema::MultimodalConfig::default();
         let pacing = zeroclaw_config::schema::PacingConfig::default();
-        let knobs = LoopKnobs::default();
+        let knobs = LoopKnobs {
+            max_iteration_behavior: settings.behavior,
+            ..Default::default()
+        };
         let approval_cfg = zeroclaw_config::schema::RiskProfileConfig {
             level: crate::security::AutonomyLevel::Full,
             ..zeroclaw_config::schema::RiskProfileConfig::default()
         };
         let approval_mgr = crate::approval::ApprovalManager::from_risk_profile(&approval_cfg);
         zeroclaw_api::GRACEFUL_STOP
-            .scope(
-                Some(Arc::clone(signal)),
-                run_tool_call_loop(ToolLoop {
+            .scope(Some(Arc::clone(signal)), async {
+                let invocation = ToolLoop {
                     parent_agent_alias: None,
                     sop_reassembly: None,
                     exec: ResolvedAgentExecution {
@@ -1326,7 +1500,7 @@ mod graceful_stop_loop_tests {
                         approval: Some(&approval_mgr),
                         multimodal_config: &multimodal,
                         config: None,
-                        max_tool_iterations: 1,
+                        max_tool_iterations: settings.iterations,
                         hooks: None,
                         excluded_tools: &[],
                         dedup_exempt_tools: &[],
@@ -1356,8 +1530,25 @@ mod graceful_stop_loop_tests {
                     ingress: IngressContext::sub_turn(),
                     agent_alias: None,
                     turn_id: "native-cap",
-                }),
-            )
+                };
+                match settings.protected {
+                    Some(start) => {
+                        invocation
+                            .run_protecting_turn(start, |error| {
+                                assert!(
+                                    !matches!(
+                                        error.downcast_ref::<StreamError>(),
+                                        Some(StreamError::InputCapacity(_))
+                                    ),
+                                    "local capacity bypasses recovery"
+                                );
+                                error.to_string() == "maximum context length exceeded"
+                            })
+                            .await
+                    }
+                    None => run_tool_call_loop(invocation).await,
+                }
+            })
             .await
     }
 }

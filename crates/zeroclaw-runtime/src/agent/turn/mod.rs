@@ -27,7 +27,7 @@ pub(crate) mod vision_route;
 
 pub(crate) use call_prep::{PreparedToolCalls, prepare_tool_calls};
 pub(crate) use context::{TurnCtx, TurnMeta};
-pub(crate) use context_recovery::{record_llm_failure, try_recover_context_overflow};
+use context_recovery::{record_llm_failure, try_recover_context_overflow};
 #[cfg(test)]
 pub(crate) use delivery_defaults::maybe_inject_channel_delivery_defaults;
 pub use events::{DraftEvent, PROGRESS_MIN_INTERVAL_MS, StreamDelta};
@@ -66,6 +66,7 @@ pub(crate) use stream_consume::consume_provider_streaming_response;
 pub(crate) use tool_specs::{IterationToolSpecs, build_iteration_tool_specs};
 pub(crate) use vision_route::{prepare_messages_for_iteration, resolve_vision_provider};
 
+use crate::agent::history_trim::{self, ActiveTurn, TrimResult};
 use crate::agent::system_prompt::{NATIVE_TOOLS_TASK_FRAMING, NO_TOOLS_TASK_FRAMING};
 use crate::agent::tool_execution::{
     ToolDispatchContext, execute_tools_parallel, execute_tools_sequential,
@@ -148,7 +149,7 @@ pub struct ToolLoop<'a> {
 }
 
 async fn enforce_reported_budget(
-    history: &mut Vec<ChatMessage>,
+    state: &mut TurnState<'_>,
     reported_input_tokens: usize,
     context_token_budget: usize,
     event_tx: Option<&tokio::sync::mpsc::Sender<TurnEvent>>,
@@ -157,16 +158,7 @@ async fn enforce_reported_budget(
     if context_token_budget == 0 || reported_input_tokens <= context_token_budget {
         return;
     }
-    let taken = std::mem::take(history);
-    let result = crate::agent::history_trim::trim_to_reported_budget(
-        taken,
-        context_token_budget,
-        reported_input_tokens,
-    );
-    if result.trimmed {
-        let mut trimmed = result.history;
-        crate::agent::history_trim::insert_breadcrumb_deduped(&mut trimmed);
-        *history = trimmed;
+    if let Some(result) = state.trim_to_budget(context_token_budget, Some(reported_input_tokens)) {
         if let Some(tx) = event_tx {
             let _ = tx
                 .send(TurnEvent::HistoryTrimmed {
@@ -186,8 +178,6 @@ async fn enforce_reported_budget(
                 turn_id: None,
             },
         );
-    } else {
-        *history = result.history;
     }
 }
 
@@ -200,6 +190,7 @@ async fn enforce_reported_budget(
 /// - `synced`: cursor — messages before this index in `canonical` have
 ///   already been synced into `history`.
 struct TurnState<'a> {
+    active_turn: Option<ActiveTurn>,
     history: &'a mut Vec<ChatMessage>,
     canonical: Option<&'a mut Vec<ChatMessage>>,
     synced: usize,
@@ -208,6 +199,7 @@ struct TurnState<'a> {
 impl<'a> TurnState<'a> {
     fn new(history: &'a mut Vec<ChatMessage>, canonical: Option<&'a mut Vec<ChatMessage>>) -> Self {
         Self {
+            active_turn: None,
             history,
             canonical,
             synced: 0,
@@ -285,27 +277,65 @@ impl<'a> TurnState<'a> {
         }
     }
 
-    /// Trim history to the given token budget, writing the result back
-    /// into `self.history`.  Returns the trim metadata so the caller can
-    /// emit log/observer events (the returned `history` field is empty —
-    /// it was consumed by the assignment to `self.history`).
-    fn trim_to_budget(
-        &mut self,
-        context_token_budget: usize,
-    ) -> crate::agent::history_trim::TrimResult {
-        let taken = std::mem::take(self.history);
-        let mut result =
-            crate::agent::history_trim::trim_to_recent_turns(taken, context_token_budget);
-        let mut history = std::mem::take(&mut result.history);
-        if result.trimmed {
-            crate::agent::history_trim::insert_breadcrumb_deduped(&mut history);
-        }
-        *self.history = history;
-        result
+    /// Opening and usage trims are best-effort. A protected turn may still
+    /// exceed the target, in which case only a real overflow requires a stop.
+    fn trim_to_budget(&mut self, budget: usize, reported: Option<usize>) -> Option<TrimResult> {
+        let mut result = if let Some(active) = &mut self.active_turn {
+            let limit = reported.map_or(budget, |used| {
+                history_trim::reported_budget(
+                    budget,
+                    crate::agent::history::estimate_history_tokens(self.history),
+                    used,
+                )
+            });
+            active.trim(self.history, limit).ok()?
+        } else {
+            let history = std::mem::take(self.history);
+            let mut result = match reported {
+                Some(used) => history_trim::trim_to_reported_budget(history, budget, used),
+                None => history_trim::trim_to_recent_turns(history, budget),
+            };
+            if result.trimmed {
+                history_trim::insert_breadcrumb_deduped(&mut result.history);
+            }
+            result
+        };
+        *self.history = std::mem::take(&mut result.history);
+        result.trimmed.then_some(result)
     }
 }
 
-pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
+impl ToolLoop<'_> {
+    /// The host must set `start` to the zero-based index of the current request's
+    /// first user row in the original history, before preprocessing. The SDK checks
+    /// the role but cannot distinguish the question from later user-role
+    /// feedback. Passing that feedback's index leaves earlier work unprotected.
+    ///
+    /// A normal overflow that cannot shrink returns
+    /// [`history_trim::ActiveTurnOverflow`] in the error chain.
+    ///
+    /// Successful cuts emit `HistoryTrimmed` with their reason. `dropped_messages`
+    /// counts removed working rows (including any old notice) before adding a new
+    /// notice. `kept_turns` counts the entire protected suffix as one turn.
+    ///
+    /// The host classifies provider rejections using the same policy as its
+    /// request admission layer. Local capacity, cancellation and interrupted
+    /// output are handled separately before consulting this classifier.
+    pub async fn run_protecting_turn(
+        self,
+        start: usize,
+        is_context_overflow: fn(&anyhow::Error) -> bool,
+    ) -> Result<String> {
+        let active = ActiveTurn::new(self.history, start, is_context_overflow)?;
+        run_loop(self, Some(active)).await
+    }
+}
+
+pub fn run_tool_call_loop(p: ToolLoop<'_>) -> impl std::future::Future<Output = Result<String>> {
+    run_loop(p, None)
+}
+
+async fn run_loop(mut p: ToolLoop<'_>, active: Option<ActiveTurn>) -> Result<String> {
     let model_switch_state = p
         .exec
         .model_switch_callback
@@ -363,6 +393,7 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
     } = exec;
 
     let mut turn_state = TurnState::new(raw_history, raw_canonical);
+    turn_state.active_turn = active;
 
     turn_state.sync_pending();
 
@@ -586,8 +617,7 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
                     )
                 );
             }
-            let result = turn_state.trim_to_budget(context_token_budget);
-            if result.trimmed {
+            if let Some(result) = turn_state.trim_to_budget(context_token_budget, None) {
                 {
                     let __zc_trim_span = ::zeroclaw_log::info_span!(
                         target: "zeroclaw_log_internal_scope",
@@ -819,8 +849,19 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
             }
             Err(e) => {
                 record_llm_failure(&ctx, llm_started_at, iteration, &e);
+                let can_finalize = iteration + 1 == max_iterations
+                    && request_tool_count > 0
+                    && knobs.max_iteration_behavior == MaxIterationBehavior::GracefulSummary;
+                // The host rejected the input before dispatch. Never trim or retry
+                // it as a provider failure. Only the tools-free request may fit.
+                if provider_call::is_input_capacity(&e) {
+                    if turn_state.active_turn.is_some() && can_finalize {
+                        break;
+                    }
+                    return Err(e);
+                }
                 let recovered = try_recover_context_overflow(
-                    turn_state.history,
+                    &mut turn_state,
                     &e,
                     iteration,
                     event_tx.as_ref(),
@@ -828,7 +869,14 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
                     context_token_budget,
                 )
                 .await;
-                if recovered {
+                if let Err(reason) = recovered {
+                    // Removing tools can still make the final request fit.
+                    if can_finalize {
+                        break;
+                    }
+                    return Err(e.context(reason));
+                }
+                if recovered == Ok(true) {
                     continue;
                 }
                 // A stream that died after caller-visible output: persist the
@@ -982,7 +1030,7 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
             turn_state.push_dual(msg);
             if let Some(reported) = reported_input_tokens {
                 enforce_reported_budget(
-                    turn_state.history,
+                    &mut turn_state,
                     reported as usize,
                     context_token_budget,
                     event_tx.as_ref(),
@@ -1251,7 +1299,7 @@ pub async fn run_tool_call_loop(mut p: ToolLoop<'_>) -> Result<String> {
 
         if let Some(reported) = reported_input_tokens {
             enforce_reported_budget(
-                turn_state.history,
+                &mut turn_state,
                 reported as usize,
                 context_token_budget,
                 event_tx.as_ref(),
@@ -2357,6 +2405,44 @@ mod reported_budget_tests {
     use super::*;
     use crate::observability::NoopObserver;
 
+    #[tokio::test]
+    async fn protected_start_survives_maintenance_opening_and_usage_cuts() {
+        let mut messages = vec![
+            ChatMessage::system("one"),
+            ChatMessage::tool(r#"{"tool_call_id":"orphan"}"#),
+            ChatMessage::user("first"),
+            ChatMessage::assistant("x".repeat(10_000)),
+            ChatMessage::system("two"),
+            ChatMessage::user("second"),
+            ChatMessage::assistant("y".repeat(1_500)),
+            ChatMessage::user("current"),
+            ChatMessage::user("host"),
+        ];
+        let mut state = TurnState::new(&mut messages, None);
+        state.active_turn = Some(ActiveTurn::new(state.history, 7, |_| false).unwrap());
+        preflight_history_maintenance(state.history);
+        let opening = state.trim_to_budget(1_000, None).unwrap();
+        assert_eq!((opening.dropped_messages, opening.kept_turns), (2, 2));
+        assert_eq!(state.history[2].content, "second");
+
+        enforce_reported_budget(&mut state, 10_000, 100, None, &NoopObserver).await;
+        let kept: Vec<_> = state
+            .history
+            .iter()
+            .map(|row| row.content.as_str())
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "one\n\ntwo",
+                &history_trim::breadcrumb().content,
+                "current",
+                "host"
+            ]
+        );
+        assert!(state.trim_to_budget(1, None).is_none());
+    }
+
     fn big_history() -> Vec<ChatMessage> {
         let big = "x".repeat(2000);
         vec![
@@ -2377,7 +2463,8 @@ mod reported_budget_tests {
         let estimated = crate::agent::history::estimate_history_tokens(&history);
         let reported = estimated * 4;
         let budget = reported / 2;
-        enforce_reported_budget(&mut history, reported, budget, None, &NoopObserver).await;
+        let mut state = TurnState::new(&mut history, None);
+        enforce_reported_budget(&mut state, reported, budget, None, &NoopObserver).await;
         assert!(
             history.len() < before,
             "over-budget no-tool history must be trimmed before it is persisted"
@@ -2398,7 +2485,8 @@ mod reported_budget_tests {
         ];
         let before: Vec<String> = history.iter().map(|m| m.content.clone()).collect();
         let estimated = crate::agent::history::estimate_history_tokens(&history);
-        enforce_reported_budget(&mut history, estimated, estimated * 4, None, &NoopObserver).await;
+        let mut state = TurnState::new(&mut history, None);
+        enforce_reported_budget(&mut state, estimated, estimated * 4, None, &NoopObserver).await;
         let after: Vec<String> = history.iter().map(|m| m.content.clone()).collect();
         assert_eq!(after, before, "within-budget history is untouched");
     }
@@ -2407,7 +2495,8 @@ mod reported_budget_tests {
     async fn enforce_noop_when_budget_disabled() {
         let mut history = big_history();
         let before: Vec<String> = history.iter().map(|m| m.content.clone()).collect();
-        enforce_reported_budget(&mut history, usize::MAX, 0, None, &NoopObserver).await;
+        let mut state = TurnState::new(&mut history, None);
+        enforce_reported_budget(&mut state, usize::MAX, 0, None, &NoopObserver).await;
         let after: Vec<String> = history.iter().map(|m| m.content.clone()).collect();
         assert_eq!(after, before, "zero budget disables enforcement");
     }
