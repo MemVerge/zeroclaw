@@ -1,8 +1,19 @@
 //! Host-requested graceful wrap-up of an in-flight tool loop.
 //!
 //! Distinct from [`tokio_util::sync::CancellationToken`]: cancel aborts the
-//! loop immediately, while this signal asks the runtime to finish the current
-//! tool wave and then issue one `tools=None` completion.
+//! loop immediately, while this signal stops dispatching new tool calls and
+//! then asks the runtime to issue one `tools=None` completion.
+//!
+//! The cutoff applies to calls that have not started yet:
+//! - A sequential wave stops before its next sibling once the signal is raised
+//!   while that wave is running.
+//! - A stop raised during asynchronous tool-call preparation skips the
+//!   unstarted calls of that wave.
+//! - Parallel calls that were already launched are allowed to finish.
+//! - A stop already present when a wave starts (for example one raised while
+//!   the model response was still streaming, such as a host budget wrap-up
+//!   that still wants an admitted final read or write to run) lets that wave
+//!   run before the tools-free completion.
 
 use std::sync::Mutex;
 
@@ -26,7 +37,9 @@ struct PublishedStop {
     wrap_up: Option<String>,
 }
 
-/// Request-once flag the host sets and the tool loop polls at wave boundaries.
+/// Request-once flag the host sets. The tool loop polls it at wave boundaries,
+/// before each sequential tool dispatch, and again after asynchronous
+/// preparation before launching a parallel batch.
 ///
 /// The winning reason and its optional wrap-up are one mutex value, so a
 /// reader that observes the reason also observes that request's instruction.
