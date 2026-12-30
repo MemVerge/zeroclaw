@@ -49,7 +49,13 @@ tokio::task_local! {
     pub static NATIVE_THINKING_OVERRIDE: Option<crate::model_provider::NativeThinkingParams>;
 
     /// Host-requested graceful wrap-up. Distinct from the loop cancellation
-    /// token: when set, the runtime finishes the current tool wave and then
-    /// issues one `tools=None` completion.
+    /// token: when set, the runtime stops dispatching calls that have not
+    /// started yet (the next sequential sibling, or the unstarted calls after
+    /// an asynchronous preparation step) and then issues one `tools=None`
+    /// completion. Calls already launched in parallel are allowed to finish,
+    /// and a wave admitted with the stop already pending (for example a host
+    /// budget wrap-up raised while the response streamed) runs before the
+    /// tools-free completion. See
+    /// [`graceful_stop`](crate::graceful_stop) for the full contract.
     pub static GRACEFUL_STOP: Option<std::sync::Arc<crate::graceful_stop::GracefulStopSignal>>;
 }

@@ -964,6 +964,7 @@ mod graceful_stop_loop_tests {
         LoopKnobs, MaxIterationBehavior, ResolvedAgentExecution, ResolvedModelAccess, ToolLoop,
         run_tool_call_loop,
     };
+    use crate::hooks::{HookHandler, HookResult, HookRunner};
     use crate::observability::NoopObserver;
     use crate::tools::{Tool, ToolResult};
     use async_trait::async_trait;
@@ -1228,15 +1229,22 @@ mod graceful_stop_loop_tests {
         assert_eq!(emitted, FINALIZER_TEXT);
     }
 
+    struct GracefulLoopOutcome {
+        text: String,
+        history: Vec<ChatMessage>,
+        events: Vec<TurnEvent>,
+    }
+
     async fn run_graceful_loop(
         provider: &dyn ModelProvider,
         tools_registry: &[Box<dyn Tool>],
         signal: Arc<GracefulStopSignal>,
         parallel_tools: bool,
-    ) -> (String, Vec<ChatMessage>) {
+        hooks: Option<&HookRunner>,
+    ) -> GracefulLoopOutcome {
         let mut history = vec![ChatMessage::user("research this")];
         let observer = NoopObserver;
-        let (event_tx, _event_rx) = mpsc::channel(64);
+        let (event_tx, mut event_rx) = mpsc::channel(4096);
         let approval_cfg = zeroclaw_config::schema::RiskProfileConfig {
             level: crate::security::AutonomyLevel::Full,
             ..zeroclaw_config::schema::RiskProfileConfig::default()
@@ -1262,7 +1270,7 @@ mod graceful_stop_loop_tests {
                         multimodal_config: &zeroclaw_config::schema::MultimodalConfig::default(),
                         config: None,
                         max_tool_iterations: 8,
-                        hooks: None,
+                        hooks,
                         excluded_tools: &[],
                         dedup_exempt_tools: &[],
                         activated_tools: None,
@@ -1295,7 +1303,40 @@ mod graceful_stop_loop_tests {
             )
             .await
             .expect("graceful loop should return a finalizer answer");
-        (result, history)
+        let mut events = Vec::new();
+        while let Ok(event) = event_rx.try_recv() {
+            events.push(event);
+        }
+        GracefulLoopOutcome {
+            text: result,
+            history,
+            events,
+        }
+    }
+
+    fn tool_event_ids(events: &[TurnEvent]) -> (Vec<String>, Vec<String>) {
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
+        for event in events {
+            match event {
+                TurnEvent::ToolCall { id, .. } => calls.push(id.clone()),
+                TurnEvent::ToolResult { id, .. } => results.push(id.clone()),
+                _ => {}
+            }
+        }
+        (calls, results)
+    }
+
+    fn tool_row<'a>(history: &'a [ChatMessage], id: &str) -> &'a str {
+        let paired = format!("\"tool_call_id\":\"{id}\"");
+        history
+            .iter()
+            .filter(|msg| msg.role == "tool")
+            .map(|msg| msg.content.as_str())
+            .find(|content| content.contains(&paired))
+            .unwrap_or_else(|| {
+                panic!("tool result for {id} must be paired in history: {history:?}")
+            })
     }
 
     #[tokio::test]
@@ -1332,7 +1373,7 @@ mod graceful_stop_loop_tests {
             }),
         ];
 
-        let (result, history) = run_graceful_loop(&provider, &tools_registry, signal, false).await;
+        let outcome = run_graceful_loop(&provider, &tools_registry, signal, false, None).await;
 
         assert_eq!(search_a_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -1345,60 +1386,208 @@ mod graceful_stop_loop_tests {
         let flags = tools_none.lock().expect("tools_none lock").clone();
         assert_eq!(flags, vec![false, true], "wave then tools=None: {flags:?}");
         assert!(
-            result.contains(FINALIZER_TEXT),
-            "returned text must include the finalizer answer: {result}"
+            outcome.text.contains(FINALIZER_TEXT),
+            "returned text must include the finalizer answer: {}",
+            outcome.text
         );
-        let tool_messages: Vec<&str> = history
-            .iter()
-            .filter(|msg| msg.role == "tool")
-            .map(|msg| msg.content.as_str())
-            .collect();
+        let (calls, results) = tool_event_ids(&outcome.events);
+        assert_eq!(calls, vec!["a"], "only the started call opens a card");
+        assert_eq!(
+            results,
+            vec!["a"],
+            "skipped calls must not emit unmatched live ToolResult events"
+        );
+        let skipped_text = crate::i18n::get_required_cli_string("turn-tool-skipped-before-start");
+        let interrupted_text =
+            crate::i18n::get_required_cli_string("turn-tool-interrupted-before-result");
+        assert_ne!(skipped_text, interrupted_text);
         for skipped_id in ["b", "c"] {
-            let paired = format!("\"tool_call_id\":\"{skipped_id}\"");
+            let row = tool_row(&outcome.history, skipped_id);
             assert!(
-                tool_messages
-                    .iter()
-                    .any(|content| content.contains(&paired)),
-                "skipped sibling {skipped_id} must keep a paired tool result: {tool_messages:?}"
+                row.contains(&skipped_text),
+                "skipped sibling {skipped_id} must use the host-stop placeholder: {row}"
+            );
+            assert!(
+                !row.contains(&interrupted_text),
+                "skipped sibling {skipped_id} must not blame the user: {row}"
             );
         }
     }
 
     #[tokio::test]
-    async fn stop_requested_during_model_call_skips_pending_parallel_wave() {
+    async fn graceful_stop_requested_during_model_call_still_runs_admitted_wave() {
+        for parallel_tools in [false, true] {
+            let tools_none = Arc::new(Mutex::new(Vec::new()));
+            let provider_calls = Arc::new(AtomicUsize::new(0));
+            let signal = Arc::new(GracefulStopSignal::new());
+            let search_a_calls = Arc::new(AtomicUsize::new(0));
+            let search_b_calls = Arc::new(AtomicUsize::new(0));
+            let provider = WaveThenFinalizerProvider {
+                tools_none: Arc::clone(&tools_none),
+                calls: Arc::clone(&provider_calls),
+                wave: vec![native_call("a", "search_a"), native_call("b", "search_b")],
+                request_stop_on_first_call: Some(Arc::clone(&signal)),
+            };
+            let tools_registry: Vec<Box<dyn Tool>> = vec![
+                Box::new(CountingTool {
+                    name: "search_a",
+                    calls: Arc::clone(&search_a_calls),
+                }),
+                Box::new(CountingTool {
+                    name: "search_b",
+                    calls: Arc::clone(&search_b_calls),
+                }),
+            ];
+
+            let outcome =
+                run_graceful_loop(&provider, &tools_registry, signal, parallel_tools, None).await;
+
+            assert_eq!(
+                search_a_calls.load(Ordering::SeqCst),
+                1,
+                "admitted wave must run (parallel={parallel_tools})"
+            );
+            assert_eq!(
+                search_b_calls.load(Ordering::SeqCst),
+                1,
+                "admitted wave must finish its calls (parallel={parallel_tools})"
+            );
+            assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
+            let flags = tools_none.lock().expect("tools_none lock").clone();
+            assert_eq!(flags, vec![false, true], "wave then tools=None: {flags:?}");
+            assert!(
+                outcome.text.contains(FINALIZER_TEXT),
+                "returned text must include the finalizer answer: {}",
+                outcome.text
+            );
+            assert!(tool_row(&outcome.history, "a").contains("search_a-out"));
+            assert!(tool_row(&outcome.history, "b").contains("search_b-out"));
+            let (calls, results) = tool_event_ids(&outcome.events);
+            assert_eq!(calls, vec!["a", "b"]);
+            assert_eq!(results, vec!["a", "b"]);
+        }
+    }
+
+    struct RequestStopDuringPrepare {
+        signal: Arc<GracefulStopSignal>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl HookHandler for RequestStopDuringPrepare {
+        fn name(&self) -> &str {
+            "request-stop-during-prepare"
+        }
+
+        async fn before_tool_call(
+            &self,
+            name: String,
+            args: serde_json::Value,
+        ) -> HookResult<(String, serde_json::Value)> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.signal.request(GracefulStopReason::NoProgress);
+            HookResult::Continue((name, args))
+        }
+    }
+
+    #[tokio::test]
+    async fn graceful_stop_requested_during_prepare_skips_parallel_calls() {
         let tools_none = Arc::new(Mutex::new(Vec::new()));
         let provider_calls = Arc::new(AtomicUsize::new(0));
         let signal = Arc::new(GracefulStopSignal::new());
         let search_a_calls = Arc::new(AtomicUsize::new(0));
+        let search_b_calls = Arc::new(AtomicUsize::new(0));
+        let hook_calls = Arc::new(AtomicUsize::new(0));
         let provider = WaveThenFinalizerProvider {
             tools_none: Arc::clone(&tools_none),
             calls: Arc::clone(&provider_calls),
-            wave: vec![native_call("a", "search_a")],
-            request_stop_on_first_call: Some(Arc::clone(&signal)),
+            wave: vec![
+                native_call("a", "search_a"),
+                native_call("a-duplicate", "search_a"),
+                native_call("b", "search_b"),
+            ],
+            request_stop_on_first_call: None,
         };
-        let tools_registry: Vec<Box<dyn Tool>> = vec![Box::new(CountingTool {
-            name: "search_a",
-            calls: Arc::clone(&search_a_calls),
-        })];
+        let tools_registry: Vec<Box<dyn Tool>> = vec![
+            Box::new(CountingTool {
+                name: "search_a",
+                calls: Arc::clone(&search_a_calls),
+            }),
+            Box::new(CountingTool {
+                name: "search_b",
+                calls: Arc::clone(&search_b_calls),
+            }),
+        ];
+        let mut hooks = HookRunner::new();
+        hooks.register(Box::new(RequestStopDuringPrepare {
+            signal: Arc::clone(&signal),
+            calls: Arc::clone(&hook_calls),
+        }));
 
-        let (result, history) = run_graceful_loop(&provider, &tools_registry, signal, true).await;
+        let outcome =
+            run_graceful_loop(&provider, &tools_registry, signal, true, Some(&hooks)).await;
 
+        assert_eq!(
+            hook_calls.load(Ordering::SeqCst),
+            3,
+            "preparation must have reached its hook for every call before dispatch"
+        );
         assert_eq!(
             search_a_calls.load(Ordering::SeqCst),
             0,
-            "a stop pending before dispatch must skip the whole wave"
+            "a stop raised during preparation must skip the parallel batch"
         );
+        assert_eq!(search_b_calls.load(Ordering::SeqCst), 0);
         assert_eq!(provider_calls.load(Ordering::SeqCst), 2);
         let flags = tools_none.lock().expect("tools_none lock").clone();
         assert_eq!(flags, vec![false, true], "wave then tools=None: {flags:?}");
         assert!(
-            result.contains(FINALIZER_TEXT),
-            "returned text must include the finalizer answer: {result}"
+            outcome.text.contains(FINALIZER_TEXT),
+            "returned text must include the finalizer answer: {}",
+            outcome.text
+        );
+        let (calls, results) = tool_event_ids(&outcome.events);
+        assert!(
+            calls.is_empty(),
+            "unstarted calls must not open cards: {calls:?}"
         );
         assert!(
-            history.iter().all(|msg| msg.role != "tool"),
-            "skipped wave must not append tool results: {history:?}"
+            results.is_empty(),
+            "unstarted calls must not emit results: {results:?}"
         );
+        let skipped_text = crate::i18n::get_required_cli_string("turn-tool-skipped-before-start");
+        let interrupted_text =
+            crate::i18n::get_required_cli_string("turn-tool-interrupted-before-result");
+        for skipped_id in ["a", "b"] {
+            let row = tool_row(&outcome.history, skipped_id);
+            assert!(
+                row.contains(&skipped_text),
+                "skipped call {skipped_id} must use the host-stop placeholder: {row}"
+            );
+            assert!(
+                !row.contains(&interrupted_text),
+                "skipped call {skipped_id} must not blame the user: {row}"
+            );
+        }
+        assert!(
+            tool_row(&outcome.history, "a-duplicate").contains("Skipped duplicate tool call"),
+            "preparation-resolved duplicate outcome must be preserved in history"
+        );
+    }
+
+    #[test]
+    fn host_stop_and_user_cancel_placeholders_are_distinct() {
+        let skipped = super::super::missing_tool_outcome(true);
+        let cancelled = super::super::missing_tool_outcome(false);
+        assert_eq!(
+            skipped.output,
+            crate::i18n::get_required_cli_string("turn-tool-skipped-before-start")
+        );
+        assert_eq!(
+            cancelled.output,
+            crate::i18n::get_required_cli_string("turn-tool-interrupted-before-result")
+        );
+        assert_ne!(skipped.output, cancelled.output);
     }
 
     #[derive(Default)]

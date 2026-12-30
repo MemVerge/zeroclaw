@@ -69,8 +69,8 @@ pub(crate) use vision_route::{prepare_messages_for_iteration, resolve_vision_pro
 use crate::agent::history_trim::{self, ActiveTurn, TrimResult};
 use crate::agent::system_prompt::{NATIVE_TOOLS_TASK_FRAMING, NO_TOOLS_TASK_FRAMING};
 use crate::agent::tool_execution::{
-    ToolDispatchContext, execute_tools_parallel, execute_tools_sequential,
-    should_execute_tools_in_parallel,
+    ToolCallSlot, ToolDispatchContext, ToolExecutionOutcome, execute_tools_parallel,
+    execute_tools_sequential, should_execute_tools_in_parallel,
 };
 use crate::security::ingress::{IngressPolicy, ingress_policy};
 use crate::util::truncate_with_ellipsis;
@@ -333,6 +333,26 @@ impl ToolLoop<'_> {
 
 pub fn run_tool_call_loop(p: ToolLoop<'_>) -> impl std::future::Future<Output = Result<String>> {
     run_loop(p, None)
+}
+
+/// Placeholder stored in provider history for a call with no real outcome.
+/// Unstarted calls skipped by a host graceful stop get a short, truthful
+/// stop placeholder; actual user cancellation keeps the interrupted wording.
+fn missing_tool_outcome(host_stop: bool) -> ToolExecutionOutcome {
+    const HOST_STOP_KEY: &str = "turn-tool-skipped-before-start";
+    const USER_CANCEL_KEY: &str = "turn-tool-interrupted-before-result";
+    ToolExecutionOutcome {
+        output: crate::i18n::get_required_cli_string(if host_stop {
+            HOST_STOP_KEY
+        } else {
+            USER_CANCEL_KEY
+        }),
+        success: false,
+        error_reason: None,
+        duration: std::time::Duration::ZERO,
+        receipt: None,
+        output_data: None,
+    }
 }
 
 async fn run_loop(mut p: ToolLoop<'_>, active: Option<ActiveTurn>) -> Result<String> {
@@ -1041,13 +1061,6 @@ async fn run_loop(mut p: ToolLoop<'_>, active: Option<ActiveTurn>) -> Result<Str
             return Ok(accumulated_display_text);
         }
 
-        // A graceful stop requested while the model was streaming must not
-        // start another wave: skip every pending tool call and wrap up now.
-        if let Some(reason) = requested_graceful_stop() {
-            graceful_reason = Some(reason);
-            break;
-        }
-
         // Relay only the portion of narration the live stream did not already
         // deliver: re-sending the whole thing duplicates it.
         if !display_text.is_empty() {
@@ -1076,6 +1089,12 @@ async fn run_loop(mut p: ToolLoop<'_>, active: Option<ActiveTurn>) -> Result<Str
         // tool executions concurrently for lower wall-clock latency.
         let allow_parallel_execution =
             parallel_tools && should_execute_tools_in_parallel(&tool_calls, approval);
+        // A graceful stop already pending here was requested while the model
+        // response was streaming (e.g. a host budget wrap-up that still wants
+        // this admitted wave's final read or write to run). A stop raised while
+        // preparation awaits hooks or approval, on the other hand, must not
+        // launch calls that have not started yet.
+        let graceful_stop_before_prepare = requested_graceful_stop();
         let PreparedToolCalls {
             mut ordered_results,
             executable_indices,
@@ -1089,9 +1108,15 @@ async fn run_loop(mut p: ToolLoop<'_>, active: Option<ActiveTurn>) -> Result<Str
             knobs.dedup_enabled,
         )
         .await?;
+        let graceful_stop_during_prepare =
+            graceful_stop_before_prepare.is_none() && requested_graceful_stop().is_some();
 
         let live_sop_queue = crate::sop::executor::new_live_action_queue();
-        let execution_result =
+        let execution_result = if graceful_stop_during_prepare {
+            Ok((0..executable_calls.len())
+                .map(|_| ToolCallSlot::NotStarted)
+                .collect())
+        } else {
             crate::sop::executor::scope_live_action_queue(live_sop_queue.clone(), async {
                 if allow_parallel_execution && executable_calls.len() > 1 {
                     let meta = ctx.meta();
@@ -1131,38 +1156,53 @@ async fn run_loop(mut p: ToolLoop<'_>, active: Option<ActiveTurn>) -> Result<Str
                     .await
                 }
             })
-            .await;
+            .await
+        };
         let executed_slots = match execution_result {
             Ok(slots) => slots,
-            Err(e) if is_tool_loop_cancelled(&e) => {
-                (0..executable_calls.len()).map(|_| None).collect()
-            }
+            Err(e) if is_tool_loop_cancelled(&e) => (0..executable_calls.len())
+                .map(|_| ToolCallSlot::NotStarted)
+                .collect(),
             Err(e) => return Err(e),
         };
 
-        let cancelled_mid_batch = executed_slots.iter().any(Option::is_none);
-        // A sequential wave cut short by a requested graceful stop still needs
-        // paired results for its skipped calls, but it wraps up instead of
-        // surfacing a hard cancellation.
-        let graceful_batch_cut = cancelled_mid_batch
-            && !cancellation_token
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-            && requested_graceful_stop().is_some();
+        let cancelled_mid_batch = executed_slots
+            .iter()
+            .any(|slot| !matches!(slot, ToolCallSlot::Completed(_)));
+        let cancellation_requested = cancellation_token
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled);
+        let graceful_stop_active = !cancellation_requested && requested_graceful_stop().is_some();
+        // A wave cut short by a requested graceful stop still needs paired
+        // results for its skipped calls, but it wraps up instead of surfacing a
+        // hard cancellation.
+        let graceful_batch_cut = cancelled_mid_batch && graceful_stop_active;
 
         let mut executed_completed_indices: Vec<usize> = Vec::new();
         let mut executed_completed_calls = Vec::new();
         let mut executed_completed_outcomes = Vec::new();
+        let mut placeholder_outcomes: Vec<(usize, ToolExecutionOutcome)> = Vec::new();
+        let mut interrupted_events: Vec<(String, String)> = Vec::new();
         for (slot, (call_idx, call)) in executed_slots.into_iter().zip(
             executable_indices
                 .iter()
                 .copied()
                 .zip(executable_calls.iter()),
         ) {
-            if let Some(outcome) = slot {
-                executed_completed_indices.push(call_idx);
-                executed_completed_calls.push(call.execution_call());
-                executed_completed_outcomes.push(outcome);
+            match slot {
+                ToolCallSlot::Completed(outcome) => {
+                    executed_completed_indices.push(call_idx);
+                    executed_completed_calls.push(call.execution_call());
+                    executed_completed_outcomes.push(outcome);
+                }
+                ToolCallSlot::Interrupted => {
+                    interrupted_events.push((call.event_id().to_owned(), call.name.clone()));
+                    placeholder_outcomes.push((call_idx, missing_tool_outcome(false)));
+                }
+                ToolCallSlot::NotStarted => {
+                    placeholder_outcomes
+                        .push((call_idx, missing_tool_outcome(graceful_stop_active)));
+                }
             }
         }
 
@@ -1176,46 +1216,20 @@ async fn run_loop(mut p: ToolLoop<'_>, active: Option<ActiveTurn>) -> Result<Str
         )
         .await;
         if cancelled_mid_batch {
-            for (idx, call) in tool_calls.iter().enumerate() {
+            for (idx, outcome) in placeholder_outcomes {
                 if ordered_results[idx].is_none() {
-                    ordered_results[idx] = Some((
-                        call.name.clone(),
-                        call.tool_call_id.clone(),
-                        crate::agent::tool_execution::ToolExecutionOutcome {
-                            output: crate::i18n::get_required_cli_string(
-                                "turn-tool-interrupted-before-result",
-                            ),
-                            success: false,
-                            error_reason: None,
-                            duration: std::time::Duration::ZERO,
-                            receipt: None,
-                            output_data: None,
-                        },
-                    ));
+                    let call = &tool_calls[idx];
+                    ordered_results[idx] =
+                        Some((call.name.clone(), call.tool_call_id.clone(), outcome));
                 }
             }
-            // Close pending cards only for executable calls whose terminal
-            // ToolResult was never emitted by the executor. A parallel call that
-            // completed before the cancellation already emitted its real result;
-            // re-emitting here would flip its card from completed to interrupted.
+            // Close pending cards only for calls that actually started and
+            // emitted a ToolCall event. Unstarted calls were never shown as
+            // live calls, so they get a history placeholder only.
             if let Some(tx) = ctx.event_tx {
-                let completed: std::collections::HashSet<usize> =
-                    executed_completed_indices.iter().copied().collect();
-                for (call_idx, call) in executable_indices.iter().zip(executable_calls.iter()) {
-                    if completed.contains(call_idx) {
-                        continue;
-                    }
-                    let interrupted = crate::agent::tool_execution::ToolExecutionOutcome {
-                        output: crate::i18n::get_required_cli_string(
-                            "turn-tool-interrupted-before-result",
-                        ),
-                        success: false,
-                        error_reason: None,
-                        duration: std::time::Duration::ZERO,
-                        receipt: None,
-                        output_data: None,
-                    };
-                    events::emit_tool_result(tx, call.event_id(), &call.name, &interrupted).await;
+                for (id, name) in interrupted_events {
+                    let interrupted = missing_tool_outcome(false);
+                    events::emit_tool_result(tx, &id, &name, &interrupted).await;
                 }
             }
         }

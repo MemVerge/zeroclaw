@@ -93,6 +93,7 @@ fn unavailable_tool_outcome(
 
 // ── Outcome ──────────────────────────────────────────────────────────────
 
+#[derive(Debug)]
 pub struct ToolExecutionOutcome {
     pub output: String,
     /// Structured output when the tool declared one (`ToolOutput::data`).
@@ -108,6 +109,20 @@ pub struct ToolExecutionOutcome {
     /// Cryptographic HMAC receipt proving this tool actually executed.
     /// Present only when tool receipts are enabled in config.
     pub receipt: Option<String>,
+}
+
+/// One executable call's position in a dispatched tool wave.
+#[derive(Debug)]
+pub(crate) enum ToolCallSlot {
+    /// The tool ran and produced an outcome. Its pending ToolCall and terminal
+    /// ToolResult events were both emitted.
+    Completed(ToolExecutionOutcome),
+    /// The tool started and emitted its pending ToolCall event, then was
+    /// cancelled before producing a terminal result.
+    Interrupted,
+    /// The tool never started and has no live ToolCall event. Only provider
+    /// history needs a paired result for this call.
+    NotStarted,
 }
 
 // ── Single tool execution ────────────────────────────────────────────────
@@ -503,7 +518,7 @@ pub(crate) async fn execute_tools_parallel(
     cancellation_token: Option<&CancellationToken>,
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
-) -> Result<Vec<Option<ToolExecutionOutcome>>> {
+) -> Result<Vec<ToolCallSlot>> {
     let futures: Vec<_> = tool_calls
         .iter()
         .map(|call| {
@@ -523,8 +538,8 @@ pub(crate) async fn execute_tools_parallel(
     let mut slots = Vec::with_capacity(results.len());
     for result in results {
         match result {
-            Ok(outcome) => slots.push(Some(outcome)),
-            Err(e) if is_tool_loop_cancelled(&e) => slots.push(None),
+            Ok(outcome) => slots.push(ToolCallSlot::Completed(outcome)),
+            Err(e) if is_tool_loop_cancelled(&e) => slots.push(ToolCallSlot::Interrupted),
             Err(e) => return Err(e),
         }
     }
@@ -541,13 +556,19 @@ pub(crate) async fn execute_tools_sequential(
     cancellation_token: Option<&CancellationToken>,
     receipt_generator: Option<&super::tool_receipts::ReceiptGenerator>,
     event_tx: Option<&Sender<TurnEvent>>,
-) -> Result<Vec<Option<ToolExecutionOutcome>>> {
-    let mut slots: Vec<Option<ToolExecutionOutcome>> = Vec::with_capacity(tool_calls.len());
+) -> Result<Vec<ToolCallSlot>> {
+    let mut slots: Vec<ToolCallSlot> = Vec::with_capacity(tool_calls.len());
+    // A stop already pending when the wave starts was requested while the
+    // model response was streaming (for example a host budget wrap-up that
+    // still wants this admitted read or write to run). Only a stop raised
+    // while the wave is running cuts off its remaining sequential calls.
+    let stop_admitted_the_wave = requested_graceful_stop().is_some();
 
     for call in tool_calls {
-        if cancellation_token.is_some_and(CancellationToken::is_cancelled)
-            || requested_graceful_stop().is_some()
-        {
+        if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
+            break;
+        }
+        if !stop_admitted_the_wave && requested_graceful_stop().is_some() {
             break;
         }
         let outcome = match execute_one_tool(
@@ -561,14 +582,17 @@ pub(crate) async fn execute_tools_sequential(
         )
         .await
         {
-            Ok(outcome) => outcome,
-            Err(e) if is_tool_loop_cancelled(&e) => break,
+            Ok(outcome) => ToolCallSlot::Completed(outcome),
+            Err(e) if is_tool_loop_cancelled(&e) => {
+                slots.push(ToolCallSlot::Interrupted);
+                break;
+            }
             Err(e) => return Err(e),
         };
-        slots.push(Some(outcome));
+        slots.push(outcome);
     }
 
-    slots.resize_with(tool_calls.len(), || None);
+    slots.resize_with(tool_calls.len(), || ToolCallSlot::NotStarted);
     Ok(slots)
 }
 

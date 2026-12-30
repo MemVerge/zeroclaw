@@ -153,13 +153,27 @@ Parallel execution is allowed only when:
 - no call in the batch requires approval;
 - the batch does not contain `tool_search`.
 
-Otherwise calls run sequentially. Sequential dispatch checks cancellation and a
-requested graceful stop before each call and stops dispatching the tail when
-either fires. A graceful stop that is already pending before a wave starts
-skips the whole wave and goes straight to the tools-free wrap-up. Parallel
-dispatch can finish some siblings while others are interrupted; completed calls
-keep their real terminal result, and only unfinished calls get an interrupted
-result.
+Otherwise calls run sequentially. Sequential dispatch checks cancellation
+before each call and stops dispatching the tail when it fires. A graceful stop
+stops dispatching calls that have not started:
+
+- a stop raised while a sequential wave is running cuts off its remaining
+  siblings;
+- a stop raised during asynchronous call preparation skips the unstarted calls
+  of that wave, including a parallel batch, while any preparation-resolved
+  outcomes (cancelled, denied, replaced, deduplicated) are preserved;
+- a stop already present when a wave starts was requested while the model
+  response was streaming (for example a host budget wrap-up that still wants an
+  admitted final read or write to run); that wave runs before the tools-free
+  completion;
+- parallel dispatch lets already launched siblings finish. Completed calls
+  keep their real terminal result, and only started-but-unfinished calls get a
+  terminal interrupted result.
+
+Skipped calls that never started are paired in provider history with a short
+localized host-stop placeholder, but emit no live `ToolCall` or `ToolResult`
+events. Actual user cancellation keeps the interrupted-by-user wording for
+started calls and emits the terminal result that closes their pending card.
 
 The ordered result vector keeps one slot per original model call. Preparation
 fills slots for cancelled, denied, replaced, or deduplicated calls; execution
