@@ -134,8 +134,21 @@ correlation id.
 
 Unknown/excluded tools, invalid native JSON arguments and duplicate-call guards
 emit an independent `TurnEvent::ToolDispatchFailed` before any recovery response.
-An invalid native batch reports both the malformed calls and the siblings that
-were skipped; raw argument payloads remain in provider history, not diagnostics.
+The OpenAI-compatible adapter preserves nonblank arguments from streamed
+and one-shot responses until validation. A missing or blank payload keeps
+the zero-argument convention of `{}`. The runtime requires a JSON object.
+Malformed arguments stay in provider history for error recovery. Diagnostics
+omit the payload, and outbound replay normalizes invalid arguments to `{}`
+for strict providers.
+
+An invalid native batch skips all siblings by default. A tool can opt into
+`Tool::supports_independent_read` only if it is read-only and independent of
+other calls. Valid siblings still go through normal preparation and approval
+when every call resolves to an opted-in static tool and no hook runner can
+rewrite a call. Rejected calls retain their original IDs and result positions.
+The path and rate-limit wrappers forward the inner tool's declaration and
+still enforce their checks. Deferred and unknown tools keep the default.
+
 Native calls received while no tools are enabled also report unavailability,
 without granting execution or changing the existing no-tools handling.
 

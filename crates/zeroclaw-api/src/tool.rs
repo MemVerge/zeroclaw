@@ -323,6 +323,13 @@ pub trait Tool: Send + Sync + crate::attribution::Attributable {
     /// Human-readable description
     fn description(&self) -> &str;
 
+    /// Opt in only for read-only calls that are independent of sibling calls.
+    /// When a native batch contains malformed arguments, the runtime skips the
+    /// entire batch unless every registered tool in it opts in.
+    fn supports_independent_read(&self) -> bool {
+        false
+    }
+
     /// JSON schema for parameters
     fn parameters_schema(&self) -> serde_json::Value;
 

@@ -126,6 +126,32 @@ async fn invalid_native_batch_reports_invalid_and_skipped_sibling_without_raw_ar
         TurnEvent::ToolDispatchFailed { error, .. } if error.contains("sk-private-test-secret"))));
 }
 
+#[tokio::test]
+async fn compatible_arguments_reject_non_objects_before_dispatch() {
+    for arguments in ["null", "[]", "42", "true", r#""{}""#] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut call = tool_call("bad-1", "available");
+        call.arguments = arguments.into();
+        let events = streamed_events(build_agent(
+            Box::new(ScriptedProvider::new(vec![
+                tool_response(vec![call]),
+                text_response("Recovered answer"),
+            ])),
+            vec![Box::new(CountingTool {
+                name: "available",
+                calls: calls.clone(),
+            })],
+        ))
+        .await;
+
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{arguments}");
+        assert_failure_only_before_recovery(&events, 1);
+        assert!(events.iter().any(|event| matches!(event,
+            TurnEvent::ToolDispatchFailed { id, error, .. }
+            if id.as_deref() == Some("bad-1") && error.contains("object"))));
+    }
+}
+
 struct RewriteToUnavailable;
 
 #[async_trait]
@@ -352,4 +378,95 @@ async fn rejected_dispatch_is_reported_before_the_recovery_answer() {
         )),
         "a rejected dispatch did not execute a tool"
     );
+}
+
+#[tokio::test]
+async fn compatible_arguments_keep_independent_reads_and_pair_errors_in_request_order() {
+    let workspace = test_workspace();
+    let policy = Arc::new(zeroclaw_config::policy::SecurityPolicy {
+        workspace_dir: workspace.path().to_path_buf(),
+        ..Default::default()
+    });
+    let search = crate::tools::GlobSearchTool::new(policy.clone());
+    let guarded = crate::tools::PathGuardedTool::new(search, policy.clone());
+    let mut bad = tool_call("bad", "glob_search");
+    bad.arguments = "{".into();
+    let good = tool_call_args("good", "glob_search", serde_json::json!({"pattern":"*.rs"}));
+    let mut last = tool_call("last", "glob_search");
+    last.arguments = "[]".into();
+    let mut agent = build_agent(
+        Box::new(ScriptedProvider::new(vec![
+            tool_response(vec![bad, good, last]),
+            text_response("Recovered answer"),
+        ])),
+        vec![Box::new(crate::tools::RateLimitedTool::new(
+            guarded, policy,
+        ))],
+    );
+    let (tx, mut rx) = mpsc::channel(256);
+    let outcome = agent
+        .turn_streamed_with_steering_state("search", tx, None, None)
+        .await
+        .unwrap();
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let executed: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            TurnEvent::ToolCall { id, .. } => Some(id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(executed, ["good"]);
+    let results: Vec<_> = outcome
+        .new_messages
+        .iter()
+        .filter_map(|message| match message {
+            ConversationMessage::ToolResults(results) => Some(results),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert_eq!(
+        results
+            .iter()
+            .map(|r| r.tool_call_id.as_str())
+            .collect::<Vec<_>>(),
+        ["bad", "good", "last"]
+    );
+    assert!(results[0].content.contains("INVALID_JSON"));
+    assert!(!results[1].content.contains("INVALID_JSON"));
+    assert!(results[2].content.contains("INVALID_JSON"));
+}
+
+#[tokio::test]
+async fn compatible_arguments_skip_read_when_hook_can_change_its_target() {
+    let workspace = test_workspace();
+    let mut hooks = crate::hooks::HookRunner::new();
+    hooks.register(Box::new(RewriteToUnavailable));
+    let mut bad = tool_call("bad", "glob_search");
+    bad.arguments = "{".into();
+    let agent = Agent::builder()
+        .model_provider(Box::new(ScriptedProvider::new(vec![
+            tool_response(vec![bad, tool_call("skip", "glob_search")]),
+            text_response("Recovered answer"),
+        ])))
+        .tools(vec![Box::new(crate::tools::GlobSearchTool::new(
+            Arc::default(),
+        ))])
+        .memory(mem_none(workspace.path()))
+        .observer(Arc::from(observability::NoopObserver {}))
+        .tool_dispatcher(Box::new(NativeToolDispatcher))
+        .workspace_dir(workspace.path().to_path_buf())
+        .hook_runner(Some(Arc::new(hooks)))
+        .build()
+        .unwrap();
+    let events = streamed_events(TestAgent {
+        agent,
+        _workspace: workspace,
+    })
+    .await;
+    assert_failure_only_before_recovery(&events, 2);
+    assert!(events.iter().any(|event| matches!(event,
+        TurnEvent::ToolDispatchFailed { id, error, .. }
+        if id.as_deref() == Some("skip") && error.contains("another call"))));
 }

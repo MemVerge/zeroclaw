@@ -127,6 +127,16 @@ impl AuthStyle {
     }
 }
 
+/// Some providers omit the payload for zero-argument calls. Preserve every
+/// nonblank payload so the runtime can reject malformed input by call ID.
+fn inbound_tool_arguments(arguments: String) -> String {
+    if arguments.trim().is_empty() {
+        "{}".to_owned()
+    } else {
+        arguments
+    }
+}
+
 /// Sanitize a tool-call `arguments` string before it is re-serialized into an
 /// outbound OpenAI-compatible chat-completions request.
 ///
@@ -139,18 +149,16 @@ impl AuthStyle {
 ///
 /// Contract:
 /// - empty / whitespace-only → `"{}"` (every upstream accepts this)
-/// - valid JSON → returned unchanged
-/// - invalid JSON → WARN-logged with **safe metadata only** (function name,
+/// - valid JSON object → returned unchanged
+/// - malformed or non-object JSON → WARN-logged with **safe metadata only** (function name,
 ///   payload length, stable error key), then `"{}"`. The raw arguments
 ///   string is **never** recorded, because tool-call arguments can contain
 ///   commands, URLs, credentials, file paths, or user content and WARN
 ///   events enter the broadcast and rolling-persistence path regardless of
 ///   the tool/LLM content-capture policy.
 ///
-/// This is the single source of truth for the tool-call arguments
-/// normalization contract. The streaming accumulator's
-/// `StreamToolCallAccumulator::into_provider_tool_call` and all typed
-/// providers' outbound `convert_messages` paths route through here.
+/// Apply only on replay. Substituting an object on ingress would turn
+/// rejected input into an executable call with default arguments.
 pub(crate) fn sanitize_tool_arguments(function_name: &str, arguments: &str) -> String {
     if arguments.trim().is_empty() {
         return "{}".to_string();
@@ -1716,11 +1724,6 @@ impl StreamToolCallAccumulator {
         used_tool_call_ids: &mut std::collections::HashSet<String>,
     ) -> Option<ProviderToolCall> {
         let name = self.name?;
-        // Route through the shared `sanitize_tool_arguments` helper so the
-        // normalization contract (empty/whitespace → "{}", invalid JSON →
-        // WARN + "{}", valid JSON → passthrough) has a single source of truth.
-        let normalized_arguments = sanitize_tool_arguments(&name, &self.arguments);
-
         Some(ProviderToolCall {
             id: reserve_tool_call_id_for_contract(
                 targets_mistral_tool_call_contract,
@@ -1728,7 +1731,7 @@ impl StreamToolCallAccumulator {
                 used_tool_call_ids,
             ),
             name,
-            arguments: normalized_arguments,
+            arguments: inbound_tool_arguments(self.arguments),
             extra_content: self.extra_content,
         })
     }
@@ -2464,8 +2467,11 @@ impl OpenAiCompatibleModelProvider {
                                     }),
                                     kind: Some("function".to_string()),
                                     function: Some(Function {
+                                        arguments: Some(sanitize_tool_arguments(
+                                            &tc.name,
+                                            &tc.arguments,
+                                        )),
                                         name: Some(tc.name),
-                                        arguments: Some(tc.arguments),
                                     }),
                                     name: None,
                                     arguments: None,
@@ -2764,27 +2770,11 @@ impl OpenAiCompatibleModelProvider {
             .into_iter()
             .filter_map(|tc| {
                 let name = tc.function_name()?;
-                let arguments = tc.function_arguments().unwrap_or_else(|| "{}".to_string());
-                let normalized_arguments = if serde_json::from_str::<serde_json::Value>(&arguments)
-                    .is_ok()
-                {
-                    arguments
-                } else {
-                    ::zeroclaw_log::record!(
-                        WARN,
-                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
-                            .with_outcome(::zeroclaw_log::EventOutcome::Unknown)
-                            .with_attrs(
-                                ::serde_json::json!({"function": name, "arguments": arguments})
-                            ),
-                        "Invalid JSON in native tool-call arguments, using empty object"
-                    );
-                    "{}".to_string()
-                };
+                let arguments = inbound_tool_arguments(tc.function_arguments().unwrap_or_default());
                 Some(ProviderToolCall {
                     id: self.reserve_tool_call_id(tc.id, &mut used_tool_call_ids),
                     name,
-                    arguments: normalized_arguments,
+                    arguments,
                     extra_content: tc.extra_content,
                 })
             })
@@ -4246,6 +4236,74 @@ mod tests {
             events.push(ev);
         }
         events
+    }
+
+    #[tokio::test]
+    async fn compatible_arguments_preserve_interleaved_invalid_call_until_dispatch() {
+        let events = collect_stream_events(
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"good","function":{"name":"search","arguments":"{\"query\":"}},{"index":1,"id":"bad","function":{"name":"search","arguments":"{\"query\":"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"unfinished"}},{"index":0,"function":{"arguments":"\"ok\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#,
+        )
+        .await;
+        let calls: Vec<_> = events
+            .into_iter()
+            .filter_map(|event| match event.unwrap() {
+                StreamEvent::ToolCall(call) => Some((call.id, call.arguments)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("good".into(), r#"{"query":"ok"}"#.into()),
+                ("bad".into(), r#"{"query":"unfinished"#.into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn compatible_arguments_preserve_zero_argument_convention() {
+        let provider = make_model_provider("test", "https://example.com", None);
+        let message = serde_json::from_value(serde_json::json!({
+            "tool_calls": [
+                {"id": "missing", "function": {"name": "status"}},
+                {"id": "blank", "function": {"name": "status", "arguments": "  "}},
+                {"id": "empty", "function": {"name": "status", "arguments": "{}"}}
+            ]
+        }))
+        .unwrap();
+        let calls = provider.parse_native_response(message).tool_calls;
+        assert_eq!(calls.len(), 3);
+        assert!(calls.iter().all(|call| call.arguments == "{}"));
+    }
+
+    #[test]
+    fn compatible_arguments_normalize_only_on_replay() {
+        let provider = make_model_provider("test", "https://example.com", None);
+        for (input, replay) in [
+            ("{", "{}"),
+            ("[]", "{}"),
+            ("{}", "{}"),
+            (r#"{"query":"[]"}"#, r#"{"query":"[]"}"#),
+        ] {
+            let message = serde_json::from_value(serde_json::json!({
+                "tool_calls": [{"id": "t1", "function": {"name": "search", "arguments": input}}]
+            }))
+            .unwrap();
+            let calls = provider.parse_native_response(message).tool_calls;
+            assert_eq!(calls[0].arguments, input);
+            let history =
+                ChatMessage::assistant(serde_json::json!({"tool_calls": calls}).to_string());
+            let converted = provider.convert_messages_for_native(&[history], true);
+            let call = &converted[0].tool_calls.as_ref().unwrap()[0];
+            assert_eq!(call.id.as_deref(), Some("t1"));
+            assert_eq!(call.function_arguments().as_deref(), Some(replay));
+        }
     }
 
     #[tokio::test]

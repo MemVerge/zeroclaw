@@ -245,6 +245,7 @@ impl<'a> TurnState<'a> {
         individual_results: &[(Option<String>, String)],
         tool_results: &str,
         use_native_tools: bool,
+        rejection: Option<parse_response::NativeToolCallRejection>,
     ) {
         let from = self.history.len();
         crate::agent::turn::history_append::append_tool_round_to_history(
@@ -255,6 +256,14 @@ impl<'a> TurnState<'a> {
             tool_results,
             use_native_tools,
         );
+        if let Some(rejection) = rejection {
+            // The assistant occupies the first slot. Restore errors in ascending
+            // request order before mirroring the complete round to canonical history.
+            for result in rejection.results {
+                let slot = (from + 1 + result.index).min(self.history.len());
+                self.history.insert(slot, result.into_message());
+            }
+        }
         if let Some(ref mut canonical) = self.canonical {
             canonical.extend_from_slice(&self.history[from..]);
         }
@@ -268,12 +277,7 @@ impl<'a> TurnState<'a> {
     ) {
         self.push_dual(ChatMessage::assistant(assistant_history_content));
         for result in rejection.results {
-            let content = serde_json::json!({
-                "tool_call_id": result.tool_call_id,
-                "content": result.content,
-                "is_error": true,
-            });
-            self.push_dual(ChatMessage::tool(content.to_string()));
+            self.push_dual(result.into_message());
         }
     }
 
@@ -848,6 +852,7 @@ async fn run_loop(mut p: ToolLoop<'_>, active: Option<ActiveTurn>) -> Result<Str
                     resp,
                     &prepared_messages.messages,
                     &iteration_tool_specs,
+                    tools_registry,
                     streamed_protocol_suppressed,
                     llm_started_at,
                     iteration,
@@ -1270,6 +1275,7 @@ async fn run_loop(mut p: ToolLoop<'_>, active: Option<ActiveTurn>) -> Result<Str
             &individual_results,
             &tool_results,
             use_native_tools,
+            native_tool_rejection,
         );
 
         if cancelled_mid_batch && !graceful_batch_cut {

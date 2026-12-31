@@ -23,6 +23,10 @@ impl Tool for GlobSearchTool {
         "glob_search"
     }
 
+    fn supports_independent_read(&self) -> bool {
+        true
+    }
+
     fn description(&self) -> &str {
         "Search for files matching a glob pattern within the workspace. \
          Returns a sorted list of matching file paths relative to the workspace root. \
