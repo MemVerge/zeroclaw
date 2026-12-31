@@ -119,6 +119,7 @@ pub(crate) struct InterpretedResponse {
 
 #[derive(Debug)]
 pub(crate) struct RejectedNativeToolCall {
+    pub(crate) index: usize,
     pub(crate) tool_call_id: String,
     pub(crate) content: String,
     pub(crate) name: String,
@@ -132,7 +133,7 @@ pub(crate) struct NativeToolCallRejection {
     pub(crate) results: Vec<RejectedNativeToolCall>,
 }
 
-fn parse_native_tool_call(call: &ToolCall) -> Result<ParsedToolCall, String> {
+pub(crate) fn parse_native_tool_call(call: &ToolCall) -> Result<ParsedToolCall, String> {
     let arguments =
         serde_json::from_str::<serde_json::Value>(&call.arguments).map_err(|error| {
             format!(
@@ -140,6 +141,12 @@ fn parse_native_tool_call(call: &ToolCall) -> Result<ParsedToolCall, String> {
                 call.name
             )
         })?;
+    if !arguments.is_object() {
+        return Err(format!(
+            "native tool call '{}' has invalid JSON arguments: expected an object",
+            call.name
+        ));
+    }
     Ok(ParsedToolCall {
         name: call.name.clone(),
         arguments,
@@ -150,7 +157,11 @@ fn parse_native_tool_call(call: &ToolCall) -> Result<ParsedToolCall, String> {
 const INVALID_NATIVE_SIBLING: &str =
     "Tool execution skipped because another call had invalid JSON arguments.";
 
-fn rejected_tool_result(call: &ToolCall, invalid_reason: Option<&str>) -> RejectedNativeToolCall {
+fn rejected_tool_result(
+    index: usize,
+    call: &ToolCall,
+    invalid_reason: Option<&str>,
+) -> RejectedNativeToolCall {
     let content = if invalid_reason.is_some() {
         serde_json::json!({"INVALID_JSON": call.arguments}).to_string()
     } else {
@@ -160,6 +171,7 @@ fn rejected_tool_result(call: &ToolCall, invalid_reason: Option<&str>) -> Reject
         .to_string()
     };
     RejectedNativeToolCall {
+        index,
         tool_call_id: call.id.clone(),
         content,
         name: call.name.clone(),
@@ -167,19 +179,33 @@ fn rejected_tool_result(call: &ToolCall, invalid_reason: Option<&str>) -> Reject
     }
 }
 
+impl RejectedNativeToolCall {
+    pub(crate) fn into_message(self) -> ChatMessage {
+        ChatMessage::tool(
+            serde_json::json!({
+                "tool_call_id": self.tool_call_id,
+                "content": self.content,
+                "is_error": true,
+            })
+            .to_string(),
+        )
+    }
+}
+
 fn native_tool_call_rejection(
     tool_calls: &[ToolCall],
     failures: &[(usize, String)],
+    skip_siblings: bool,
 ) -> NativeToolCallRejection {
     let results = tool_calls
         .iter()
         .enumerate()
-        .map(|(index, call)| {
+        .filter_map(|(index, call)| {
             let reason = failures
                 .iter()
                 .find(|failure| failure.0 == index)
                 .map(|(_, reason)| reason.as_str());
-            rejected_tool_result(call, reason)
+            (skip_siblings || reason.is_some()).then(|| rejected_tool_result(index, call, reason))
         })
         .collect();
     let issue = failures
@@ -192,7 +218,8 @@ fn native_tool_call_rejection(
 
 fn parse_native_tool_calls(
     tool_calls: &[ToolCall],
-) -> Result<Vec<ParsedToolCall>, NativeToolCallRejection> {
+    registry: &[Box<dyn crate::tools::Tool>],
+) -> (Vec<ParsedToolCall>, Option<NativeToolCallRejection>) {
     let mut parsed = Vec::with_capacity(tool_calls.len());
     let mut failures = Vec::new();
     for (index, call) in tool_calls.iter().enumerate() {
@@ -202,10 +229,24 @@ fn parse_native_tool_calls(
         }
     }
     if failures.is_empty() {
-        Ok(parsed)
-    } else {
-        Err(native_tool_call_rejection(tool_calls, &failures))
+        return (parsed, None);
     }
+    // Consult the actual registered tools, never model-supplied names or schemas alone.
+    let independent = tool_calls.iter().all(|call| {
+        crate::agent::tool_execution::find_tool(registry, &call.name)
+            .is_some_and(|tool| tool.supports_independent_read())
+    });
+    if !independent {
+        parsed.clear();
+    }
+    (
+        parsed,
+        Some(native_tool_call_rejection(
+            tool_calls,
+            &failures,
+            !independent,
+        )),
+    )
 }
 
 /// Interpret a successful chat response. Takes the response by value and
@@ -215,6 +256,7 @@ pub(crate) async fn interpret_chat_response(
     resp: ChatResponse,
     history: &[ChatMessage],
     specs: &IterationToolSpecs,
+    registry: &[Box<dyn crate::tools::Tool>],
     streamed_protocol_suppressed: bool,
     llm_started_at: Instant,
     iteration: usize,
@@ -274,10 +316,9 @@ pub(crate) async fn interpret_chat_response(
             .await;
         (Vec::new(), None)
     } else {
-        match parse_native_tool_calls(&resp.tool_calls) {
-            Ok(calls) => (calls, None),
-            Err(rejection) => (Vec::new(), Some(rejection)),
-        }
+        // A hook could rewrite a read into a write. Retain atomic rejection then.
+        let independent_tools = if ctx.hooks.is_none() { registry } else { &[] };
+        parse_native_tool_calls(&resp.tool_calls, independent_tools)
     };
     if let Some(rejection) = &native_tool_rejection {
         super::rejected_calls::report_native_rejection(ctx.event_tx, rejection).await;
@@ -422,7 +463,7 @@ mod tests {
             extra_content: None,
         }];
 
-        let rejection = parse_native_tool_calls(&calls).unwrap_err();
+        let rejection = parse_native_tool_calls(&calls, &[]).1.unwrap();
 
         assert!(rejection.issue.contains("run_javascript"));
         assert!(rejection.issue.contains("invalid JSON arguments"));
@@ -447,7 +488,9 @@ mod tests {
                 extra_content: None,
             },
         ];
-        let rejection = parse_native_tool_calls(&calls).expect_err("invalid batch");
+        let rejection = parse_native_tool_calls(&calls, &[])
+            .1
+            .expect("invalid batch");
 
         assert_eq!(rejection.results[0].tool_call_id, "bad");
         assert_eq!(
@@ -474,7 +517,7 @@ mod tests {
             extra_content: None,
         }];
 
-        let parsed = parse_native_tool_calls(&calls).unwrap();
+        let parsed = parse_native_tool_calls(&calls, &[]).0;
 
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].name, "search");
@@ -677,7 +720,7 @@ mod cost_usd_regression_tests {
         let now = std::time::Instant::now();
         crate::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT
             .scope(Some(cost_ctx), async {
-                interpret_chat_response(&ctx, resp, &[], &specs, false, now, 0, false).await;
+                interpret_chat_response(&ctx, resp, &[], &specs, &[], false, now, 0, false).await;
             })
             .await;
 

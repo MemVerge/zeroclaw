@@ -193,18 +193,31 @@ pub struct NativeToolDispatcher;
 impl ToolDispatcher for NativeToolDispatcher {
     fn parse_response(&self, response: &ChatResponse) -> (String, Vec<ParsedToolCall>) {
         let text = response.text.clone().unwrap_or_default();
+        // This legacy interface has no rejection channel or registered tool
+        // metadata. Fail the batch closed, as the turn engine does by default.
         let calls = response
             .tool_calls
             .iter()
-            .map(|tc| ParsedToolCall {
-                name: tc.name.clone(),
-                arguments: serde_json::from_str(&tc.arguments).unwrap_or_else(|e| {
-                    ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_category(::zeroclaw_log::EventCategory::Tool).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"tool": tc.name, "error": format!("{}", e)})), "Failed to parse native tool call arguments as JSON; defaulting to empty object");
-                    Value::Object(serde_json::Map::new())
-                }),
-                tool_call_id: Some(tc.id.clone()),
+            .map(super::turn::parse_response::parse_native_tool_call)
+            .map(|parsed| {
+                parsed.map(|call| ParsedToolCall {
+                    name: call.name,
+                    arguments: call.arguments,
+                    tool_call_id: call.tool_call_id,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|error| {
+                ::zeroclaw_log::record!(
+                    WARN,
+                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Reject)
+                        .with_category(::zeroclaw_log::EventCategory::Tool)
+                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                        .with_attrs(serde_json::json!({"error": error})),
+                    "Rejected native tool batch with invalid arguments"
+                );
+                Vec::new()
+            });
         (text, calls)
     }
 
@@ -328,6 +341,24 @@ mod tests {
         let dispatcher = XmlToolDispatcher;
         let (_, calls) = dispatcher.parse_response(&response);
         assert!(calls.is_empty());
+    }
+
+    #[test]
+    fn compatible_arguments_dispatcher_never_fabricates_empty_objects() {
+        for arguments in ["{", "null", "[]"] {
+            let response = ChatResponse {
+                tool_calls: vec![zeroclaw_providers::ToolCall {
+                    id: "bad".into(),
+                    name: "search".into(),
+                    arguments: arguments.into(),
+                    extra_content: None,
+                }],
+                text: None,
+                usage: None,
+                reasoning_content: None,
+            };
+            assert!(NativeToolDispatcher.parse_response(&response).1.is_empty());
+        }
     }
 
     #[test]

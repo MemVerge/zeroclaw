@@ -37,6 +37,10 @@ impl<T: Tool> Tool for RateLimitedTool<T> {
         self.inner.name()
     }
 
+    fn supports_independent_read(&self) -> bool {
+        self.inner.supports_independent_read()
+    }
+
     fn description(&self) -> &str {
         self.inner.description()
     }
@@ -130,6 +134,10 @@ impl<T: Tool> Attributable for PathGuardedTool<T> {
 impl<T: Tool> Tool for PathGuardedTool<T> {
     fn name(&self) -> &str {
         self.inner.name()
+    }
+
+    fn supports_independent_read(&self) -> bool {
+        self.inner.supports_independent_read()
     }
 
     fn description(&self) -> &str {
